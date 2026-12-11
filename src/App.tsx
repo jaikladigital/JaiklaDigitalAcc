@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   User,
   onAuthStateChanged,
@@ -15,6 +15,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
 } from 'firebase/firestore';
 import {
@@ -81,6 +82,11 @@ import { StorageView } from './views/StorageView';
 import { SettingsView } from './views/SettingsView';
 import { AnnualReportsView } from './views/AnnualReportsView';
 import { toastError, toastSuccess } from './utils/swal';
+import {
+  buildSanitizedUrgentRequestDoc,
+  findMatchedExpenseForUrgentRequest,
+  getEffectiveUrgentRequestStatus,
+} from './utils/urgentReconciliation';
 
 type ActiveTab =
   | 'dashboard'
@@ -404,6 +410,51 @@ function MainApp() {
     return Array.from(uids);
   }, [user, teamMembers]);
 
+  const reconciledUrgentIdsRef = useRef<Set<string>>(new Set());
+
+  // Background status reconciliation for admin: if an urgent request already exists in expenses,
+  // sync its Firestore status to 'imported' outside of onSnapshot to avoid duplicate imports.
+  useEffect(() => {
+    const isAdminUser =
+      authReady &&
+      Boolean(user) &&
+      user?.email === 'jaikladigital@gmail.com' &&
+      Boolean(user?.emailVerified);
+    if (!isAdminUser || urgentRequests.length === 0 || expenses.length === 0) {
+      return;
+    }
+
+    const toReconcile = urgentRequests.filter((req) => {
+      if (req.status === 'imported' || req.status === 'rejected') return false;
+      if (reconciledUrgentIdsRef.current.has(req.id)) return false;
+      return Boolean(findMatchedExpenseForUrgentRequest(req, expenses));
+    });
+
+    if (toReconcile.length === 0) return;
+
+    toReconcile.forEach((req) => {
+      const matched = findMatchedExpenseForUrgentRequest(req, expenses);
+      if (!matched) return;
+      reconciledUrgentIdsRef.current.add(req.id);
+      void updateDoc(doc(db, 'urgent_requests', req.id), {
+        status: 'imported',
+        importedExpenseId: matched.id,
+        updatedAt: serverTimestamp(),
+      }).catch(() =>
+        setDoc(
+          doc(db, 'urgent_requests', req.id),
+          buildSanitizedUrgentRequestDoc(req, {
+            status: 'imported',
+            importedExpenseId: matched.id,
+            updatedAt: serverTimestamp(),
+          })
+        ).catch((err) => {
+          console.warn('Could not reconcile urgent request status:', req.id, err);
+        })
+      );
+    });
+  }, [authReady, user, urgentRequests, expenses]);
+
   const pendingEmergencyCount = useMemo(
     () =>
       expenses.filter(
@@ -411,7 +462,9 @@ function MainApp() {
           e.isEmergencyCash &&
           (e.emergencyStatus === 'pending_reimburse' || !e.emergencyStatus)
       ).length +
-      urgentRequests.filter((r) => r.status === 'pending_review').length,
+      urgentRequests.filter(
+        (r) => getEffectiveUrgentRequestStatus(r, expenses) === 'pending_review'
+      ).length,
     [expenses, urgentRequests]
   );
 

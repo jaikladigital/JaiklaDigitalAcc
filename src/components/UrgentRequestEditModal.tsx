@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import {
   AlertCircle,
   ArrowRightCircle,
@@ -22,10 +22,11 @@ import {
   X,
   ZoomIn,
 } from 'lucide-react';
-import { db, uploadAssetFile } from '../firebase';
+import { db, logFirestoreError, OperationType, uploadAssetFile } from '../firebase';
 import {
   clampString,
   EmergencyPayerType,
+  Expense,
   FIELD_LIMITS,
   Project,
   Supplier,
@@ -44,12 +45,18 @@ import {
   scanReceiptFile,
   scanReceiptFromDataUrlOrImage,
 } from '../utils/receiptOcrClient';
+import {
+  buildSanitizedUrgentRequestDoc,
+  findMatchedExpenseForUrgentRequest,
+  getEffectiveUrgentRequestStatus,
+} from '../utils/urgentReconciliation';
 import { closeSwal, showUploadLoading, toastError, toastSuccess } from '../utils/swal';
 import { ModalPortal } from './ModalPortal';
 import { ThaiDatePickerField } from './ThaiDatePickerField';
 
 interface UrgentRequestEditModalProps {
   request: UrgentExpenseRequest;
+  expenses?: Expense[];
   projects: Project[];
   suppliers: Supplier[];
   onClose: () => void;
@@ -79,6 +86,7 @@ const STATUS_LABELS: Record<UrgentRequestStatus, { label: string; cls: string }>
 
 export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
   request,
+  expenses = [],
   projects,
   suppliers,
   onClose,
@@ -86,6 +94,17 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
   onSaved,
   onSavedAndProceedImport,
 }) => {
+  const matchedExpense = useMemo(
+    () => findMatchedExpenseForUrgentRequest(request, expenses),
+    [request, expenses]
+  );
+  const effectiveStatus = useMemo(
+    () => getEffectiveUrgentRequestStatus(request, expenses),
+    [request, expenses]
+  );
+  const isAlreadyImported = effectiveStatus === 'imported';
+  const linkedExpenseId = matchedExpense?.id || (request.importedExpenseId || '').trim();
+
   const [payerType, setPayerType] = useState<EmergencyPayerType>(request.payerType || 'employee');
   const [payerName, setPayerName] = useState(request.payerName || '');
   const [submitterPhone, setSubmitterPhone] = useState(request.submitterPhone || '');
@@ -99,7 +118,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
   const [description, setDescription] = useState(request.description || '');
   const [urgencyReason, setUrgencyReason] = useState(request.urgencyReason || '');
   const [reviewNotes, setReviewNotes] = useState(request.reviewNotes || '');
-  const [status, setStatus] = useState<UrgentRequestStatus>(request.status || 'pending_review');
+  const [status, setStatus] = useState<UrgentRequestStatus>(effectiveStatus);
 
   // Evidence photos editable state
   const [receiptUrl, setReceiptUrl] = useState<string>(request.receiptUrl || '');
@@ -352,7 +371,8 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
     const resolvedTreatment: VatTreatment =
       safeVatRate <= 0 || calculated.vatAmount <= 0 ? 'none' : vatTreatment;
 
-    const updatePayload = {
+    const nextStatus: UrgentRequestStatus = isAlreadyImported ? 'imported' : status;
+    const editableFields = {
       payerType,
       payerName: cleanPayerName,
       submitterPhone: cleanPhone,
@@ -364,8 +384,8 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
       description: cleanDescription,
       urgencyReason: cleanUrgencyReason,
       reviewNotes: cleanReviewNotes,
-      receiptUrl: cleanReceiptUrl,
-      extraPhotoUrl: cleanExtraPhotoUrl,
+      receiptUrl: clampString(cleanReceiptUrl, 58000),
+      extraPhotoUrl: clampString(cleanExtraPhotoUrl, 58000),
       amount: calculated.amountBeforeVat,
       vatRate: safeVatRate,
       vatAmount: calculated.vatAmount,
@@ -374,19 +394,31 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
       whtAmount: calculated.whtAmount,
       netPaid: calculated.netPaid,
       paymentDate: cleanPaymentDate,
-      status,
-      updatedAt: serverTimestamp(),
+      status: nextStatus,
+      ...(linkedExpenseId ? { importedExpenseId: linkedExpenseId } : {}),
     };
 
     setSaving(true);
     try {
-      await updateDoc(doc(db, 'urgent_requests', request.id), updatePayload);
+      try {
+        await updateDoc(doc(db, 'urgent_requests', request.id), {
+          ...editableFields,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        const sanitizedPayload = buildSanitizedUrgentRequestDoc(request, {
+          ...editableFields,
+          importedExpenseId: linkedExpenseId || request.importedExpenseId || '',
+          updatedAt: serverTimestamp(),
+        });
+        await setDoc(doc(db, 'urgent_requests', request.id), sanitizedPayload);
+      }
 
-      if (request.status === 'imported' && request.importedExpenseId && syncPhotosToImported) {
+      if (isAlreadyImported && linkedExpenseId && syncPhotosToImported) {
         try {
-          await updateDoc(doc(db, 'expenses', request.importedExpenseId), {
-            receiptUrl: cleanReceiptUrl,
-            extraPhotoUrl: cleanExtraPhotoUrl,
+          await updateDoc(doc(db, 'expenses', linkedExpenseId), {
+            receiptUrl: clampString(cleanReceiptUrl, 58000),
+            extraPhotoUrl: clampString(cleanExtraPhotoUrl, 58000),
             updatedAt: serverTimestamp(),
           });
         } catch {
@@ -407,8 +439,8 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
         description: cleanDescription,
         urgencyReason: cleanUrgencyReason,
         reviewNotes: cleanReviewNotes,
-        receiptUrl: cleanReceiptUrl,
-        extraPhotoUrl: cleanExtraPhotoUrl,
+        receiptUrl: clampString(cleanReceiptUrl, 58000),
+        extraPhotoUrl: clampString(cleanExtraPhotoUrl, 58000),
         amount: calculated.amountBeforeVat,
         vatRate: safeVatRate,
         vatAmount: calculated.vatAmount,
@@ -417,10 +449,11 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
         whtAmount: calculated.whtAmount,
         netPaid: calculated.netPaid,
         paymentDate: cleanPaymentDate,
-        status,
+        status: nextStatus,
+        ...(linkedExpenseId ? { importedExpenseId: linkedExpenseId } : {}),
       };
 
-      if (andProceedImport && onSavedAndProceedImport) {
+      if (andProceedImport && !isAlreadyImported && onSavedAndProceedImport) {
         toastSuccess(
           `บันทึกการแก้ไขคำขอ ${request.voucherNo} แล้ว`,
           'กรุณาตรวจสอบหมวดบัญชีและกดปุ่ม “ยืนยันนำเข้าบัญชีและอนุมัติ” ด้านล่าง'
@@ -433,7 +466,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
         onClose();
       }
     } catch (error) {
-      console.error('Failed to update urgent request:', error);
+      logFirestoreError(error, OperationType.UPDATE, `urgent_requests/${request.id}`);
       const errMsg = error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง';
       toastError('บันทึกข้อมูลคำขอไม่สำเร็จ', errMsg);
     } finally {
@@ -661,15 +694,15 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                   </div>
                 </div>
 
-                {request.status === 'imported' && (
+                {isAlreadyImported && (
                   <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-200 text-[11px] text-blue-900 leading-relaxed space-y-1.5">
                     <div className="flex items-start gap-1.5">
                       <AlertCircle className="w-3.5 h-3.5 text-blue-700 shrink-0 mt-0.5" />
                       <span>
-                        คำขอนี้ถูกนำเข้าเป็นรายการบัญชีแล้ว การแก้ไขตรงนี้จะปรับข้อมูลในกล่องคำขอภายนอก
+                        คำขอนี้ถูกนำเข้าเป็นรายการบัญชีแล้ว การแก้ไขตรงนี้จะปรับข้อมูลในกล่องคำขอภายนอกและซิงก์สถานะเป็น &ldquo;นำเข้าบัญชีแล้ว&rdquo;
                       </span>
                     </div>
-                    {request.importedExpenseId && (
+                    {linkedExpenseId && (
                       <label className="flex items-center gap-1.5 font-semibold cursor-pointer text-blue-950">
                         <input
                           type="checkbox"
@@ -1178,7 +1211,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
               {saving ? 'กำลังบันทึก...' : 'บันทึกการแก้ไข'}
             </button>
 
-            {onSavedAndProceedImport && request.status !== 'imported' && (
+            {onSavedAndProceedImport && !isAlreadyImported && (
               <button
                 type="button"
                 disabled={saving}

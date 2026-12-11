@@ -744,7 +744,7 @@ service cloud.firestore {
       allow update: if isValidId(requestId)
         && isAdmin()
         && isValidUrgentRequest(incoming())
-        && incoming().createdAt == existing().createdAt
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time;
       allow delete: if isValidId(requestId) && isAdmin();
     }

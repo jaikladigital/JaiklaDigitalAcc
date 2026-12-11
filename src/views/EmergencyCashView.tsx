@@ -5,6 +5,7 @@ import {
   deleteDoc,
   doc,
   serverTimestamp,
+  setDoc,
   updateDoc,
 } from 'firebase/firestore';
 import {
@@ -38,6 +39,7 @@ import {
   auth,
   db,
   handleFirestoreError,
+  logFirestoreError,
   OperationType,
   uploadAssetFile,
 } from '../firebase';
@@ -100,6 +102,11 @@ import {
   ensureCompanyOverheadInfrastructure,
   suggestCategoryForExpenseText,
 } from '../utils/companyOverheadSetup';
+import {
+  buildSanitizedUrgentRequestDoc,
+  findMatchedExpenseForUrgentRequest,
+  getEffectiveUrgentRequestStatus,
+} from '../utils/urgentReconciliation';
 
 interface EmergencyCashViewProps {
   expenses: Expense[];
@@ -313,7 +320,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       }
       return infra;
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'projects');
+      logFirestoreError(error, OperationType.CREATE, 'projects');
+      toastError(
+        'ไม่สามารถตั้งค่าโปรเจกต์กลางอัตโนมัติได้',
+        error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง'
+      );
       return null;
     } finally {
       setSettingUpOverhead(false);
@@ -757,7 +768,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       });
       toastSuccess(`อัปเดตสถานะ ${exp.emergencyVoucherNo || ''} เป็น "${STATUS_META[nextStatus].label}"`);
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `expenses/${exp.id}`);
+      logFirestoreError(error, OperationType.UPDATE, `expenses/${exp.id}`);
+      toastError(
+        'อัปเดตสถานะไม่สำเร็จ',
+        error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง'
+      );
     }
   };
 
@@ -768,7 +783,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       await deleteDoc(doc(db, 'expenses', exp.id));
       toastSuccess('ลบรายการเงินสดฉุกเฉินแล้ว');
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `expenses/${exp.id}`);
+      logFirestoreError(error, OperationType.DELETE, `expenses/${exp.id}`);
+      toastError(
+        'ลบรายการไม่สำเร็จ',
+        error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง'
+      );
     }
   };
 
@@ -787,8 +806,32 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
 
   const openImportUrgentModal = (req: UrgentExpenseRequest) => {
     const latest = urgentRequests.find((r) => r.id === req.id) || req;
-    if (latest.status === 'imported') {
-      toastSuccess(`รายการ ${latest.voucherNo} ถูกนำเข้าบัญชีเรียบร้อยแล้ว`);
+    const effectiveStatus = getEffectiveUrgentRequestStatus(latest, expenses);
+    const matchedExpense = findMatchedExpenseForUrgentRequest(latest, expenses);
+
+    if (effectiveStatus === 'imported') {
+      if (latest.status !== 'imported' && matchedExpense) {
+        void updateDoc(doc(db, 'urgent_requests', latest.id), {
+          status: 'imported',
+          importedExpenseId: matchedExpense.id,
+          updatedAt: serverTimestamp(),
+        }).catch(() =>
+          setDoc(
+            doc(db, 'urgent_requests', latest.id),
+            buildSanitizedUrgentRequestDoc(latest, {
+              status: 'imported',
+              importedExpenseId: matchedExpense.id,
+              updatedAt: serverTimestamp(),
+            })
+          ).catch(() => {})
+        );
+      }
+      toastSuccess(
+        `รายการ ${latest.voucherNo} ถูกนำเข้าบัญชีเรียบร้อยแล้ว`,
+        matchedExpense?.emergencyVoucherNo
+          ? `พบข้อมูลในระบบรายจ่ายแล้ว (${matchedExpense.emergencyVoucherNo})`
+          : undefined
+      );
       return;
     }
     setImportingRequest(latest);
@@ -796,13 +839,27 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
 
   const handleRejectUrgentRequest = async (req: UrgentExpenseRequest) => {
     try {
-      await updateDoc(doc(db, 'urgent_requests', req.id), {
-        status: 'rejected',
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await updateDoc(doc(db, 'urgent_requests', req.id), {
+          status: 'rejected',
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        await setDoc(
+          doc(db, 'urgent_requests', req.id),
+          buildSanitizedUrgentRequestDoc(req, {
+            status: 'rejected',
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
       toastSuccess(`ปิดคำขอ ${req.voucherNo} เรียบร้อย`);
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `urgent_requests/${req.id}`);
+      logFirestoreError(error, OperationType.UPDATE, `urgent_requests/${req.id}`);
+      toastError(
+        `ไม่สามารถปฏิเสธคำขอ ${req.voucherNo} ได้`,
+        error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง'
+      );
     }
   };
 
@@ -813,7 +870,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       await deleteDoc(doc(db, 'urgent_requests', req.id));
       toastSuccess(`ลบคำขอเบิกด่วน ${req.voucherNo} แล้ว`);
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `urgent_requests/${req.id}`);
+      logFirestoreError(error, OperationType.DELETE, `urgent_requests/${req.id}`);
+      toastError(
+        `ไม่สามารถลบคำขอ ${req.voucherNo} ได้`,
+        error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง'
+      );
     }
   };
 
@@ -987,14 +1048,23 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                 </button>
               )}
               <span className="text-xs font-mono-num font-bold text-amber-800">
-                รอตรวจสอบ {urgentRequests.filter((r) => r.status === 'pending_review').length} / ทั้งหมด {urgentRequests.length} รายการ
+                รอตรวจสอบ{' '}
+                {
+                  urgentRequests.filter(
+                    (r) => getEffectiveUrgentRequestStatus(r, expenses) === 'pending_review'
+                  ).length
+                }{' '}
+                / ทั้งหมด {urgentRequests.length} รายการ
               </span>
             </div>
           </div>
 
           {/* Mobile Urgent Request Cards */}
           <div className="md:hidden space-y-3">
-            {urgentRequests.map((req) => (
+            {urgentRequests.map((req) => {
+              const effectiveStatus = getEffectiveUrgentRequestStatus(req, expenses);
+              const matchedExpense = findMatchedExpenseForUrgentRequest(req, expenses);
+              return (
               <div key={req.id} className="bg-white border border-amber-200 rounded-xl p-3.5 space-y-2.5 text-xs">
                 <div className="flex items-start justify-between gap-2">
                   <div>
@@ -1080,7 +1150,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                     <Edit3 className="w-3.5 h-3.5" />
                     แก้ไข
                   </button>
-                  {req.status === 'pending_review' ? (
+                  {effectiveStatus === 'pending_review' ? (
                     <>
                       <button
                         type="button"
@@ -1108,14 +1178,19 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                     <div className="ms-auto inline-flex items-center gap-2">
                       <span
                         className={`font-semibold ${
-                          req.status === 'imported' || req.status === 'approved'
+                          effectiveStatus === 'imported' || effectiveStatus === 'approved'
                             ? 'text-emerald-700'
                             : 'text-slate-500'
                         }`}
+                        title={
+                          matchedExpense
+                            ? `เชื่อมกับรายจ่าย ${matchedExpense.emergencyVoucherNo || matchedExpense.id}`
+                            : undefined
+                        }
                       >
-                        {req.status === 'imported'
+                        {effectiveStatus === 'imported'
                           ? 'นำเข้าบัญชีแล้ว ✓'
-                          : req.status === 'rejected'
+                          : effectiveStatus === 'rejected'
                             ? 'ปฏิเสธแล้ว'
                             : 'อนุมัติแล้ว'}
                       </span>
@@ -1130,7 +1205,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                   )}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
 
           {/* Tablet & Desktop Table */}
@@ -1147,7 +1223,10 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {urgentRequests.map((req) => (
+                {urgentRequests.map((req) => {
+                  const effectiveStatus = getEffectiveUrgentRequestStatus(req, expenses);
+                  const matchedExpense = findMatchedExpenseForUrgentRequest(req, expenses);
+                  return (
                   <tr key={req.id}>
                     <td>
                       <div className="font-mono-num font-bold text-rose-700 text-xs">
@@ -1229,7 +1308,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                       )}
                     </td>
                     <td className="text-end">
-                      {req.status === 'pending_review' ? (
+                      {effectiveStatus === 'pending_review' ? (
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
@@ -1267,14 +1346,19 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                         <div className="inline-flex items-center gap-1.5">
                           <span
                             className={`text-xs font-semibold me-1 ${
-                              req.status === 'imported' || req.status === 'approved'
+                              effectiveStatus === 'imported' || effectiveStatus === 'approved'
                                 ? 'text-emerald-700'
                                 : 'text-slate-500'
                             }`}
+                            title={
+                              matchedExpense
+                                ? `เชื่อมกับรายจ่าย ${matchedExpense.emergencyVoucherNo || matchedExpense.id}`
+                                : undefined
+                            }
                           >
-                            {req.status === 'imported'
+                            {effectiveStatus === 'imported'
                               ? 'นำเข้าบัญชีแล้ว ✓'
-                              : req.status === 'rejected'
+                              : effectiveStatus === 'rejected'
                                 ? 'ปฏิเสธแล้ว'
                                 : 'อนุมัติแล้ว'}
                           </span>
@@ -1299,7 +1383,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                       )}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -2649,6 +2734,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       {importingRequest && (
         <UrgentRequestImportModal
           request={importingRequest}
+          expenses={expenses}
           company={company}
           customers={customers}
           projects={projects}
@@ -2666,6 +2752,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       {editingUrgentRequest && (
         <UrgentRequestEditModal
           request={editingUrgentRequest}
+          expenses={expenses}
           projects={projects}
           suppliers={suppliers}
           onClose={() => setEditingUrgentRequest(null)}

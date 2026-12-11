@@ -1,5 +1,16 @@
-import React, { useMemo, useState } from 'react';
-import { collection, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
 import {
   AlertTriangle,
   Building2,
@@ -12,11 +23,18 @@ import {
   Tag,
   X,
 } from 'lucide-react';
-import { auth, db, OperationType } from '../firebase';
+import {
+  auth,
+  db,
+  getFirebaseTargetInfo,
+  logFirestoreError,
+  OperationType,
+} from '../firebase';
 import {
   CompanyProfile,
   Customer,
   EmergencyCashStatus,
+  Expense,
   FIELD_LIMITS,
   Project,
   ServiceCategory,
@@ -36,11 +54,16 @@ import {
   ensureCompanyOverheadInfrastructure,
   suggestCategoryForExpenseText,
 } from '../utils/companyOverheadSetup';
+import {
+  buildSanitizedUrgentRequestDoc,
+  findMatchedExpenseForUrgentRequest,
+} from '../utils/urgentReconciliation';
 import { toastError, toastSuccess } from '../utils/swal';
 import { ModalPortal } from './ModalPortal';
 
 interface UrgentRequestImportModalProps {
   request: UrgentExpenseRequest;
+  expenses?: Expense[];
   company: CompanyProfile;
   customers: Customer[];
   projects: Project[];
@@ -60,6 +83,7 @@ const PURPOSE_CHIPS = [
 
 export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> = ({
   request,
+  expenses = [],
   company,
   customers,
   projects,
@@ -169,6 +193,63 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
   );
   const [importingBusy, setImportingBusy] = useState(false);
 
+  const inMemoryMatchedExpense = useMemo(
+    () => findMatchedExpenseForUrgentRequest(request, expenses),
+    [request, expenses]
+  );
+  const [dbMatchedExpense, setDbMatchedExpense] = useState<Expense | null>(null);
+  const matchedExpense = inMemoryMatchedExpense || dbMatchedExpense || undefined;
+  const alreadyImportedInDb =
+    request.status === 'imported' ||
+    Boolean(matchedExpense) ||
+    Boolean(request.importedExpenseId && request.importedExpenseId.trim().length > 0);
+
+  useEffect(() => {
+    if (inMemoryMatchedExpense) return;
+    let cancelled = false;
+
+    const verifyExistingExpenseInDb = async () => {
+      try {
+        const linkedId = (request.importedExpenseId || '').trim();
+        if (linkedId) {
+          const linkedSnap = await getDoc(doc(db, 'expenses', linkedId));
+          if (!cancelled && linkedSnap.exists()) {
+            setDbMatchedExpense({
+              id: linkedSnap.id,
+              ...(linkedSnap.data() as Omit<Expense, 'id'>),
+            });
+            return;
+          }
+        }
+
+        const cleanVoucher = (request.voucherNo || '').trim();
+        if (cleanVoucher) {
+          const snap = await getDocs(
+            query(
+              collection(db, 'expenses'),
+              where('emergencyVoucherNo', '==', cleanVoucher),
+              limit(1)
+            )
+          );
+          if (!cancelled && !snap.empty) {
+            const first = snap.docs[0];
+            setDbMatchedExpense({
+              id: first.id,
+              ...(first.data() as Omit<Expense, 'id'>),
+            });
+          }
+        }
+      } catch {
+        // Non-blocking pre-check
+      }
+    };
+
+    void verifyExistingExpenseInDb();
+    return () => {
+      cancelled = true;
+    };
+  }, [inMemoryMatchedExpense, request.importedExpenseId, request.voucherNo]);
+
   const readiness = useMemo(
     () => checkOverheadReadiness(company, customers, projects, categories),
     [company, customers, projects, categories]
@@ -274,6 +355,25 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
     });
   };
 
+  const updateUrgentRequestAsImported = async (expenseId: string) => {
+    try {
+      await updateDoc(doc(db, 'urgent_requests', request.id), {
+        status: 'imported',
+        importedExpenseId: expenseId,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (updateErr) {
+      // Fallback for legacy urgent_requests documents that might have missing/extra fields
+      const sanitizedPayload = buildSanitizedUrgentRequestDoc(request, {
+        status: 'imported',
+        importedExpenseId: expenseId,
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(doc(db, 'urgent_requests', request.id), sanitizedPayload);
+      void updateErr;
+    }
+  };
+
   const handleConfirmImport = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (importingBusy) return;
@@ -284,19 +384,13 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       return;
     }
 
-    if (request.status === 'imported' && request.importedExpenseId) {
-      toastError(`รายการ ${request.voucherNo} ถูกนำเข้าบัญชีไปแล้ว`);
-      onClose();
-      return;
-    }
-
     const cleanDesc = (descriptionText || '').trim() || (request.description || '').trim();
-    if (!cleanDesc) {
+    if (!cleanDesc && !alreadyImportedInDb) {
       toastError('กรุณาระบุรายละเอียดค่าใช้จ่าย');
       return;
     }
 
-    if (costCenterMode === 'project' && !projects.some((p) => p.id === selectedProjectId)) {
+    if (!alreadyImportedInDb && costCenterMode === 'project' && !projects.some((p) => p.id === selectedProjectId)) {
       toastError('กรุณาเลือกโปรเจกต์ หรือสลับเป็นโหมดค่าใช้จ่ายทั่วไปของบริษัท');
       return;
     }
@@ -307,9 +401,47 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
     ).slice(0, FIELD_LIMITS.maxTeamUids);
 
     let currentOpType: OperationType = OperationType.WRITE;
-    let currentOpPath = `expenses & urgent_requests/${request.id}`;
+    let currentOpPath = `urgent_requests/${request.id}`;
+    let createdExpenseId = '';
 
     try {
+      // Final pre-write database cross-check to avoid duplicate expense entries
+      let existingMatched = matchedExpense;
+      if (!existingMatched && (request.voucherNo || '').trim()) {
+        try {
+          const dupSnap = await getDocs(
+            query(
+              collection(db, 'expenses'),
+              where('emergencyVoucherNo', '==', request.voucherNo.trim()),
+              limit(1)
+            )
+          );
+          if (!dupSnap.empty) {
+            const firstDoc = dupSnap.docs[0];
+            existingMatched = {
+              id: firstDoc.id,
+              ...(firstDoc.data() as Omit<Expense, 'id'>),
+            };
+          }
+        } catch {
+          // Proceed if query check unavailable
+        }
+      }
+
+      const linkedExpenseId = existingMatched?.id || (request.importedExpenseId || '').trim();
+      if (request.status === 'imported' || linkedExpenseId) {
+        currentOpType = OperationType.UPDATE;
+        currentOpPath = `urgent_requests/${request.id}`;
+        await updateUrgentRequestAsImported(linkedExpenseId);
+        toastSuccess(
+          `ปรับสถานะ ${request.voucherNo} เป็น "นำเข้าบัญชีแล้ว"`,
+          'ตรวจพบรายการนี้ในระบบรายจ่ายเรียบร้อยแล้ว (ไม่สร้างข้อมูลซ้ำ)'
+        );
+        onImported?.(request.voucherNo);
+        onClose();
+        return;
+      }
+
       let targetProjectId = '';
       let targetEventName = '';
       let availableCategories = [...categories];
@@ -322,7 +454,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
 
       if (needsOverheadProject || needsPresetCategory) {
         currentOpType = OperationType.CREATE;
-        currentOpPath = 'customers/projects/service_categories (overhead setup)';
+        currentOpPath = 'customers/projects/service_categories';
         const infra = await ensureCompanyOverheadInfrastructure({
           uid,
           teamUids: activeTeam,
@@ -410,13 +542,12 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       const safePayerName = clampString(request.payerName, FIELD_LIMITS.companyName) || safeSupplierName;
       const safePayerType = request.payerType === 'supplier' ? 'supplier' : 'employee';
 
+      // Step 1: Create the expense record in accounting first (isolated so any error identifies the exact step)
       const expenseRef = doc(collection(db, 'expenses'));
-      currentOpType = OperationType.WRITE;
-      currentOpPath = `expenses/${expenseRef.id} + urgent_requests/${request.id}`;
+      currentOpType = OperationType.CREATE;
+      currentOpPath = `expenses/${expenseRef.id}`;
 
-      const batch = writeBatch(db);
-
-      batch.set(expenseRef, {
+      await setDoc(expenseRef, {
         projectId: targetProjectId,
         eventName: safeEventName,
         supplierId: '',
@@ -440,8 +571,8 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         netPaid: accountingPreview.finalNetPaid,
         paymentDate: payDate,
         monthYear: getMonthYearFromDate(payDate),
-        receiptUrl: clampString(request.receiptUrl, 59500),
-        extraPhotoUrl: clampString(request.extraPhotoUrl, 59500),
+        receiptUrl: clampString(request.receiptUrl, 58000),
+        extraPhotoUrl: clampString(request.extraPhotoUrl, 58000),
         wht50TawiNo: '',
         wht50TawiIssued: false,
         incomeType50Tawi: clampString(resolvedCategoryName, 200),
@@ -460,13 +591,12 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         updatedAt: serverTimestamp(),
       });
 
-      batch.update(doc(db, 'urgent_requests', request.id), {
-        status: 'imported',
-        importedExpenseId: expenseRef.id,
-        updatedAt: serverTimestamp(),
-      });
+      createdExpenseId = expenseRef.id;
 
-      await batch.commit();
+      // Step 2: Mark the urgent_requests document as imported
+      currentOpType = OperationType.UPDATE;
+      currentOpPath = `urgent_requests/${request.id}`;
+      await updateUrgentRequestAsImported(expenseRef.id);
 
       toastSuccess(
         `อนุมัติและนำเข้า ${request.voucherNo} ลงบัญชีเรียบร้อย`,
@@ -475,22 +605,11 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       onImported?.(request.voucherNo);
       onClose();
     } catch (error) {
+      logFirestoreError(error, currentOpType, currentOpPath);
       const rawMessage = error instanceof Error ? error.message : String(error);
       const currentUserEmail = auth.currentUser?.email || '';
       const isVerified = Boolean(auth.currentUser?.emailVerified);
-      console.error(
-        'Firestore Error:',
-        JSON.stringify({
-          error: rawMessage,
-          operationType: currentOpType,
-          path: currentOpPath,
-          authInfo: {
-            userId: auth.currentUser?.uid,
-            email: currentUserEmail,
-            emailVerified: isVerified,
-          },
-        })
-      );
+      const targetInfo = getFirebaseTargetInfo();
 
       let friendlyReason = rawMessage || 'กรุณาตรวจสอบการเชื่อมต่อและลองใหม่อีกครั้ง';
       if (rawMessage.includes('permission') || rawMessage.includes('PERMISSION_DENIED')) {
@@ -498,8 +617,10 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
           friendlyReason = `บัญชี ${currentUserEmail || uid} ยังไม่ได้ยืนยันอีเมลในระบบ กรุณาออกจากระบบและเข้าสู่ระบบด้วย Google ใหม่อีกครั้ง`;
         } else if (currentUserEmail !== 'jaikladigital@gmail.com') {
           friendlyReason = `บัญชีที่เข้าสู่ระบบคือ ${currentUserEmail || '-'} กรุณาเข้าสู่ระบบด้วยอีเมลผู้ดูแลระบบ (jaikladigital@gmail.com)`;
+        } else if (createdExpenseId) {
+          friendlyReason = `บันทึกรายจ่ายลงบัญชีแล้ว (${createdExpenseId}) แต่ขั้นตอนอัปเดตสถานะ ${currentOpPath} ถูกปฏิเสธ บนฐานข้อมูล ${targetInfo.projectId}/${targetInfo.databaseId}`;
         } else {
-          friendlyReason = `ขั้นตอน ${currentOpPath} ถูกปฏิเสธ (${rawMessage})`;
+          friendlyReason = `ขั้นตอน ${currentOpPath} ถูกปฏิเสธ (${rawMessage}) [DB: ${targetInfo.projectId} / ${targetInfo.databaseId}] — หากใช้งานผ่านโดเมนภายนอก กรุณาตรวจสอบว่าได้ตั้งค่า VITE_FIREBASE_DATABASE_ID หรือเผยแพร่กฎ Firestore บนฐานข้อมูล ${targetInfo.databaseId} แล้ว`;
         }
       }
       toastError('ไม่สามารถนำเข้าบัญชีและอนุมัติได้', friendlyReason);
@@ -547,6 +668,18 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
           onSubmit={handleConfirmImport}
           className="p-4 sm:p-5 space-y-4 overflow-y-auto overscroll-contain flex-1 min-h-0 text-sm"
         >
+          {alreadyImportedInDb && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-950 text-xs flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold">ตรวจพบรายการนี้ในฐานข้อมูลรายจ่ายแล้ว</div>
+                <div className="mt-0.5 text-emerald-900">
+                  เลขที่อ้างอิง {matchedExpense?.emergencyVoucherNo || request.voucherNo} ถูกบันทึกเข้าสู่ระบบบัญชีแล้ว — การกดปุ่มด้านล่างจะไม่สร้างรายการจ่ายซ้ำ และจะอัปเดตสถานะเป็น &ldquo;นำเข้าบัญชีแล้ว&rdquo; ให้ตรงกัน
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Request Snapshot + Switch to Edit */}
           <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -881,7 +1014,11 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
             className="btn btn-success px-4 fw-semibold text-xs sm:text-sm inline-flex items-center gap-1.5"
           >
             <CheckCircle2 className="w-4 h-4" />
-            {importingBusy ? 'กำลังนำเข้าบัญชี...' : 'ยืนยันนำเข้าบัญชีและอนุมัติ'}
+            {importingBusy
+              ? 'กำลังดำเนินการ...'
+              : alreadyImportedInDb
+                ? 'ปรับสถานะเป็นนำเข้าบัญชีแล้ว'
+                : 'ยืนยันนำเข้าบัญชีและอนุมัติ'}
           </button>
         </div>
       </div>
