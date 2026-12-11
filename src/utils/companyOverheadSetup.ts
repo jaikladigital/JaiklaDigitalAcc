@@ -197,7 +197,9 @@ export async function ensureCompanyOverheadInfrastructure(params: {
   createdCount: number;
 }> {
   const { uid, teamUids, company, customers, projects, categories } = params;
-  const activeTeam = Array.from(new Set([uid, ...teamUids])).slice(0, FIELD_LIMITS.maxTeamUids);
+  const activeTeam = Array.from(
+    new Set([uid, ...teamUids].filter((id) => typeof id === 'string' && id.trim().length > 0))
+  ).slice(0, FIELD_LIMITS.maxTeamUids);
   let createdCount = 0;
 
   // 1. Ensure Internal Customer

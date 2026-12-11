@@ -12,7 +12,7 @@ import {
   Tag,
   X,
 } from 'lucide-react';
-import { auth, db } from '../firebase';
+import { auth, db, OperationType } from '../firebase';
 import {
   CompanyProfile,
   Customer,
@@ -302,7 +302,12 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
     }
 
     setImportingBusy(true);
-    const activeTeam = Array.from(new Set([uid, ...teamUids])).slice(0, FIELD_LIMITS.maxTeamUids);
+    const activeTeam = Array.from(
+      new Set([uid, ...teamUids].filter((id) => typeof id === 'string' && id.trim().length > 0))
+    ).slice(0, FIELD_LIMITS.maxTeamUids);
+
+    let currentOpType: OperationType = OperationType.WRITE;
+    let currentOpPath = `expenses & urgent_requests/${request.id}`;
 
     try {
       let targetProjectId = '';
@@ -315,10 +320,12 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
           (overheadKind === 'admin' && !readiness.adminProject));
       const needsPresetCategory = categoryValue.startsWith('__preset__:');
 
-      if (needsOverheadProject || needsPresetCategory || (!readiness.isFullyReady && costCenterMode === 'overhead')) {
+      if (needsOverheadProject || needsPresetCategory) {
+        currentOpType = OperationType.CREATE;
+        currentOpPath = 'customers/projects/service_categories (overhead setup)';
         const infra = await ensureCompanyOverheadInfrastructure({
           uid,
-          teamUids,
+          teamUids: activeTeam,
           company,
           customers,
           projects,
@@ -404,6 +411,9 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       const safePayerType = request.payerType === 'supplier' ? 'supplier' : 'employee';
 
       const expenseRef = doc(collection(db, 'expenses'));
+      currentOpType = OperationType.WRITE;
+      currentOpPath = `expenses/${expenseRef.id} + urgent_requests/${request.id}`;
+
       const batch = writeBatch(db);
 
       batch.set(expenseRef, {
@@ -465,14 +475,34 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       onImported?.(request.voucherNo);
       onClose();
     } catch (error) {
-      console.error('Failed to import urgent request:', error);
-      const errMsg = error instanceof Error ? error.message : 'กรุณาตรวจสอบสิทธิ์ผู้ดูแลระบบและการเชื่อมต่อ';
-      toastError(
-        'ไม่สามารถนำเข้าบัญชีและอนุมัติได้',
-        errMsg.includes('permission') || errMsg.includes('PERMISSION_DENIED')
-          ? 'บัญชีที่เข้าสู่ระบบไม่มีสิทธิ์อนุมัติหรือข้อมูลไม่ผ่านเงื่อนไข กรุณาตรวจสอบอีเมลผู้ดูแลระบบ (jaikladigital@gmail.com)'
-          : errMsg
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      const currentUserEmail = auth.currentUser?.email || '';
+      const isVerified = Boolean(auth.currentUser?.emailVerified);
+      console.error(
+        'Firestore Error:',
+        JSON.stringify({
+          error: rawMessage,
+          operationType: currentOpType,
+          path: currentOpPath,
+          authInfo: {
+            userId: auth.currentUser?.uid,
+            email: currentUserEmail,
+            emailVerified: isVerified,
+          },
+        })
       );
+
+      let friendlyReason = rawMessage || 'กรุณาตรวจสอบการเชื่อมต่อและลองใหม่อีกครั้ง';
+      if (rawMessage.includes('permission') || rawMessage.includes('PERMISSION_DENIED')) {
+        if (!isVerified) {
+          friendlyReason = `บัญชี ${currentUserEmail || uid} ยังไม่ได้ยืนยันอีเมลในระบบ กรุณาออกจากระบบและเข้าสู่ระบบด้วย Google ใหม่อีกครั้ง`;
+        } else if (currentUserEmail !== 'jaikladigital@gmail.com') {
+          friendlyReason = `บัญชีที่เข้าสู่ระบบคือ ${currentUserEmail || '-'} กรุณาเข้าสู่ระบบด้วยอีเมลผู้ดูแลระบบ (jaikladigital@gmail.com)`;
+        } else {
+          friendlyReason = `ขั้นตอน ${currentOpPath} ถูกปฏิเสธ (${rawMessage})`;
+        }
+      }
+      toastError('ไม่สามารถนำเข้าบัญชีและอนุมัติได้', friendlyReason);
     } finally {
       setImportingBusy(false);
     }

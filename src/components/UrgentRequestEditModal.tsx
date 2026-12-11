@@ -420,11 +420,15 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
         status,
       };
 
-      toastSuccess(`อัปเดตข้อมูลคำขอ ${request.voucherNo} เรียบร้อย`);
       if (andProceedImport && onSavedAndProceedImport) {
+        toastSuccess(
+          `บันทึกการแก้ไขคำขอ ${request.voucherNo} แล้ว`,
+          'กรุณาตรวจสอบหมวดบัญชีและกดปุ่ม “ยืนยันนำเข้าบัญชีและอนุมัติ” ด้านล่าง'
+        );
         onClose();
         onSavedAndProceedImport(updatedRequest);
       } else {
+        toastSuccess(`อัปเดตข้อมูลคำขอ ${request.voucherNo} เรียบร้อย`);
         if (onSaved) onSaved(updatedRequest);
         onClose();
       }
