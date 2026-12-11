@@ -370,6 +370,9 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
       amount: Number(amount) || 0,
       vatRate: Number(vatRate) || 0,
       vatAmount,
+      vatTreatment: (Number(vatRate) > 0 && vatAmount > 0 ? 'deductible' : 'none') as
+        | 'deductible'
+        | 'none',
       whtRate: Number(whtRate) || 0,
       whtAmount,
       netPaid,
@@ -1489,11 +1492,17 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
                 <strong>฿{formatTHB(amount)}</strong>
               </div>
               <div className="flex flex-wrap justify-between gap-2 text-slate-700">
-                <span>VAT {vatRate}% · หัก ณ ที่จ่าย {whtRate}%:</span>
+                <span>VAT ({vatRate}%) · ยอดรวมตามบิล:</span>
                 <span>
-                  +฿{formatTHB(vatAmount)} / -฿{formatTHB(whtAmount)}
+                  +฿{formatTHB(vatAmount)} (รวม ฿{formatTHB(amount + vatAmount)})
                 </span>
               </div>
+              {whtAmount > 0 && (
+                <div className="flex flex-wrap justify-between gap-2 text-rose-700">
+                  <span>หัก ณ ที่จ่าย ({whtRate}% ของฐานก่อน VAT):</span>
+                  <span>-฿{formatTHB(whtAmount)}</span>
+                </div>
+              )}
               <div className="pt-1.5 border-t border-teal-200/80 flex flex-wrap justify-between items-center gap-2">
                 <span className="font-sans font-semibold text-teal-900">ยอดเบิกคืนสุทธิ:</span>
                 <strong className="text-teal-900 text-base">

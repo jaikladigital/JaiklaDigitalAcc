@@ -4,8 +4,10 @@ import { CompanyProfile, Expense } from '../types/accounting';
 import { formatShortDate, formatTHB } from '../utils/formatters';
 import { bahtText } from '../utils/thaiBaht';
 import { formatThaiLineBreaks } from '../utils/thaiText';
+import { resolveExpenseVatBreakdown } from '../utils/vatCompliance';
 import { JaiklaLogoSVG, JaiklaSignatureSVG, JaiklaStampSVG } from './BrandAssets';
 import { ResponsiveA4Frame } from './ResponsiveA4Frame';
+import { ModalPortal } from './ModalPortal';
 
 interface EmergencyCashVoucherModalProps {
   expense: Expense;
@@ -47,7 +49,7 @@ export const EmergencyCashVoucherModal: React.FC<EmergencyCashVoucherModalProps>
   const hasAnyPhoto = Boolean(expense.receiptUrl || expense.extraPhotoUrl);
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs overflow-y-auto p-3 sm:p-4 md:p-8 flex flex-col items-center">
+    <ModalPortal zIndex={60} variant="printable" onClose={onClose}>
       {/* Top Toolbar */}
       <div className="no-print w-full max-w-[210mm] flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-4 py-3 mb-4 shadow-sm animate-figma-modal">
         <div className="min-w-0">
@@ -223,14 +225,31 @@ export const EmergencyCashVoucherModal: React.FC<EmergencyCashVoucherModalProps>
                         {formatTHB(expense.amount)}
                       </td>
                     </tr>
-                    <tr>
-                      <td colSpan={3} className="py-1.5 px-2.5 border border-slate-400 text-right">
-                        ภาษีมูลค่าเพิ่ม VAT ({expense.vatRate}%)
-                      </td>
-                      <td className="py-1.5 px-2.5 border border-slate-400 text-right font-mono-num">
-                        {formatTHB(expense.vatAmount)}
-                      </td>
-                    </tr>
+                    {(() => {
+                      const vatBreakdown = resolveExpenseVatBreakdown(expense);
+                      if (vatBreakdown.treatment === 'non_deductible') {
+                        return (
+                          <tr>
+                            <td colSpan={3} className="py-1.5 px-2.5 border border-slate-400 text-right text-[11px] text-amber-900">
+                              ภาษีซื้อต้องห้าม (VAT {vatBreakdown.effectiveVatRate}% ม.82/5: ฿{formatTHB(vatBreakdown.nonDeductibleVat)} รวมในยอดค่าใช้จ่ายฐาน ฿{formatTHB(vatBreakdown.baseBeforeVat)} แล้ว · เคลม ภ.พ.30)
+                            </td>
+                            <td className="py-1.5 px-2.5 border border-slate-400 text-right font-mono-num">
+                              {formatTHB(0)}
+                            </td>
+                          </tr>
+                        );
+                      }
+                      return (
+                        <tr>
+                          <td colSpan={3} className="py-1.5 px-2.5 border border-slate-400 text-right">
+                            ภาษีมูลค่าเพิ่ม VAT ({expense.vatRate}%)
+                          </td>
+                          <td className="py-1.5 px-2.5 border border-slate-400 text-right font-mono-num">
+                            {formatTHB(expense.vatAmount)}
+                          </td>
+                        </tr>
+                      );
+                    })()}
                     <tr>
                       <td colSpan={3} className="py-1.5 px-2.5 border border-slate-400 text-right">
                         หักภาษี ณ ที่จ่าย WHT ({expense.whtRate}%)
@@ -346,6 +365,6 @@ export const EmergencyCashVoucherModal: React.FC<EmergencyCashVoucherModalProps>
           </div>
         </ResponsiveA4Frame>
       </div>
-    </div>
+    </ModalPortal>
   );
 };

@@ -134,7 +134,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Figma-style Smooth Micro-interactions */
+/* Figma-style Smooth Micro-interactions (release transform cleanly so fixed children stay viewport-anchored) */
 @keyframes figmaFadeSlideUp {
   0% {
     opacity: 0;
@@ -142,27 +142,27 @@
   }
   100% {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
 
 @keyframes figmaModalEnter {
   0% {
     opacity: 0;
-    transform: translateY(14px) scale(0.97);
+    transform: translateY(12px) scale(0.98);
   }
   100% {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
 
 .animate-figma-in {
-  animation: figmaFadeSlideUp 220ms var(--ease-figma) both;
+  animation: figmaFadeSlideUp 200ms var(--ease-figma) backwards;
 }
 
 .animate-figma-modal {
-  animation: figmaModalEnter 240ms var(--ease-figma) both;
+  animation: figmaModalEnter 220ms var(--ease-figma) backwards;
 }
 
 .figma-card {
@@ -468,6 +468,20 @@ html[data-graphics="on"] .figma-card-interactive:hover {
 
   .no-print {
     display: none !important;
+  }
+
+  body.jkd-print-modal-open #root {
+    display: none !important;
+  }
+
+  .jkd-print-modal-backdrop {
+    position: static !important;
+    inset: auto !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    display: block !important;
   }
 
   .responsive-a4-outer {

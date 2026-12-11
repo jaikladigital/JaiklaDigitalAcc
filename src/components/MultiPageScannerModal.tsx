@@ -21,6 +21,7 @@ import {
 import { ReceiptOcrResponse, scanMultiPageScannedItems } from '../utils/receiptOcrClient';
 import { formatBytes } from '../utils/storageOptimizer';
 import { toastError, toastSuccess } from '../utils/swal';
+import { ModalPortal } from './ModalPortal';
 
 export interface MultiPageScanResult {
   receiptUrl: string;
@@ -197,10 +198,19 @@ export const MultiPageScannerModal: React.FC<MultiPageScannerModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-[60] bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
-      <div className="bg-white border border-slate-200 rounded-xl w-full max-w-5xl shadow-2xl animate-figma-modal overflow-hidden my-auto flex flex-col max-h-[92vh]">
+    <ModalPortal
+      zIndex={65}
+      closeOnBackdropClick={!uploadingAndScanning}
+      onClose={() => {
+        if (!uploadingAndScanning) onClose();
+      }}
+    >
+      <div
+        className="bg-white border border-slate-200 rounded-2xl w-full max-w-5xl shadow-2xl animate-figma-modal overflow-hidden flex flex-col max-h-[92dvh]"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50">
+        <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="p-2 rounded-lg bg-slate-900 text-white shrink-0">
               <FileStack className="w-4 h-4" />
@@ -405,7 +415,7 @@ export const MultiPageScannerModal: React.FC<MultiPageScannerModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
+        <div className="px-4 sm:px-5 py-3 border-t border-slate-200 bg-slate-50/95 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
             <input
               type="checkbox"
@@ -416,12 +426,12 @@ export const MultiPageScannerModal: React.FC<MultiPageScannerModalProps> = ({
             ให้ AI อ่านข้อมูลจากทุกหน้า ({Math.min(pages.length, 12)} หน้า) ลงแบบฟอร์มอัตโนมัติ
           </label>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 ms-auto">
             <button
               type="button"
               onClick={onClose}
               disabled={uploadingAndScanning}
-              className="btn btn-light border text-sm"
+              className="btn btn-light border text-xs sm:text-sm"
             >
               ยกเลิก
             </button>
@@ -429,7 +439,7 @@ export const MultiPageScannerModal: React.FC<MultiPageScannerModalProps> = ({
               type="button"
               disabled={pages.length === 0 || processing || uploadingAndScanning}
               onClick={handleConfirmAttachAndScan}
-              className="figma-btn inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50"
+              className="figma-btn inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50"
             >
               <CheckCircle2 className="w-4 h-4" />
               {uploadingAndScanning
@@ -439,6 +449,6 @@ export const MultiPageScannerModal: React.FC<MultiPageScannerModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </ModalPortal>
   );
 };

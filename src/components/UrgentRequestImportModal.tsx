@@ -21,6 +21,7 @@ import {
   Project,
   ServiceCategory,
   UrgentExpenseRequest,
+  VatTreatment,
   WhtFormType,
   clampString,
 } from '../types/accounting';
@@ -36,6 +37,7 @@ import {
   suggestCategoryForExpenseText,
 } from '../utils/companyOverheadSetup';
 import { toastError, toastSuccess } from '../utils/swal';
+import { ModalPortal } from './ModalPortal';
 
 interface UrgentRequestImportModalProps {
   request: UrgentExpenseRequest;
@@ -153,7 +155,13 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
   );
 
   const [vatComplianceMode, setVatComplianceMode] = useState<'deductible' | 'non_deductible'>(
-    request.vatAmount > 0 && vatRisk.likelyNonDeductible ? 'non_deductible' : 'deductible'
+    request.vatTreatment === 'non_deductible'
+      ? 'non_deductible'
+      : request.vatTreatment === 'deductible' && !vatRisk.likelyNonDeductible
+        ? 'deductible'
+        : request.vatAmount > 0 && vatRisk.likelyNonDeductible
+          ? 'non_deductible'
+          : 'deductible'
   );
 
   const [descriptionText, setDescriptionText] = useState<string>(
@@ -369,6 +377,14 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       const resolvedFormType: WhtFormType = accountingPreview.whtAmt > 0 ? 'PND53' : 'NONE';
       const payDate = request.paymentDate || getTodayISO();
 
+      const expenseVatTreatment: VatTreatment = !hasVat
+        ? 'none'
+        : accountingPreview.foldVat
+          ? 'non_deductible'
+          : 'deductible';
+      const baseAmountClean = Number(request.amount) || 0;
+      const rawVatClean = Number(request.vatAmount) || 0;
+
       const expenseRef = await addDoc(collection(db, 'expenses'), {
         projectId: targetProjectId,
         eventName: clampString(targetEventName, FIELD_LIMITS.eventName),
@@ -388,6 +404,9 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         amount: accountingPreview.finalAmount,
         vatRate: accountingPreview.finalVatRate,
         vatAmount: accountingPreview.finalVatAmount,
+        vatTreatment: expenseVatTreatment,
+        preVatBaseAmount: baseAmountClean,
+        nonDeductibleVatAmount: accountingPreview.foldVat ? rawVatClean : 0,
         whtRate: accountingPreview.whtRate,
         whtAmount: accountingPreview.whtAmt,
         netPaid: accountingPreview.finalNetPaid,
@@ -433,10 +452,13 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4">
-      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-2xl shadow-2xl animate-figma-modal overflow-hidden max-h-[94vh] flex flex-col">
+    <ModalPortal zIndex={50} onClose={onClose}>
+      <div
+        className="bg-white border border-slate-200 rounded-2xl w-full max-w-2xl shadow-2xl animate-figma-modal overflow-hidden max-h-[94dvh] flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
-        <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/80">
+        <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/90 shrink-0">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm sm:text-base font-bold text-slate-900 m-0">
@@ -451,13 +473,22 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
               {request.vendorName ? ` · ร้าน: ${request.vendorName}` : ''}
             </p>
           </div>
-          <button type="button" onClick={onClose} className="btn btn-sm btn-light shrink-0">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="ปิดหน้าต่าง"
+            className="btn btn-sm btn-light border shrink-0 min-h-[38px] min-w-[38px] inline-flex items-center justify-center"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Scrollable Body */}
-        <form onSubmit={handleConfirmImport} className="p-4 sm:p-5 space-y-4 overflow-y-auto text-sm">
+        <form
+          id="urgent-import-form"
+          onSubmit={handleConfirmImport}
+          className="p-4 sm:p-5 space-y-4 overflow-y-auto overscroll-contain flex-1 min-h-0 text-sm"
+        >
           {/* Request Snapshot + Switch to Edit */}
           <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -765,29 +796,37 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
             </div>
             <div className="pt-2 mt-1 border-t border-slate-700 flex flex-wrap items-center justify-between gap-2 font-mono-num">
               <span>ค่าใช้จ่ายลงบัญชี: ฿{formatTHB(accountingPreview.finalAmount)}</span>
-              <span>VAT ซื้อ: ฿{formatTHB(accountingPreview.finalVatAmount)}</span>
-              <span className="font-bold text-sm text-amber-300">
+              {accountingPreview.foldVat ? (
+                <span className="text-amber-300">
+                  (ฐาน ฿{formatTHB(request.amount)} + VAT ต้องห้าม ฿{formatTHB(request.vatAmount)}) · เคลม ภ.พ.30: ฿0.00
+                </span>
+              ) : (
+                <span>VAT ซื้อเคลม ภ.พ.30: ฿{formatTHB(accountingPreview.finalVatAmount)}</span>
+              )}
+              <span className="font-bold text-sm text-emerald-300">
                 ยอดโอน/จ่ายสุทธิ: ฿{formatTHB(accountingPreview.finalNetPaid)}
               </span>
             </div>
           </div>
 
-          {/* Actions */}
-          <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-100">
-            <button type="button" onClick={onClose} className="btn btn-light border">
-              ยกเลิก
-            </button>
-            <button
-              type="submit"
-              disabled={importingBusy}
-              className="btn btn-success px-4 fw-semibold inline-flex items-center gap-1.5"
-            >
-              <CheckCircle2 className="w-4 h-4" />
-              {importingBusy ? 'กำลังนำเข้าบัญชี...' : 'ยืนยันนำเข้าบัญชี & อนุมัติ'}
-            </button>
-          </div>
         </form>
+
+        {/* Sticky Footer Actions */}
+        <div className="px-4 sm:px-5 py-3 border-t border-slate-200 bg-slate-50/95 flex flex-wrap justify-end gap-2 shrink-0">
+          <button type="button" onClick={onClose} className="btn btn-light border text-xs sm:text-sm">
+            ยกเลิก
+          </button>
+          <button
+            type="submit"
+            form="urgent-import-form"
+            disabled={importingBusy}
+            className="btn btn-success px-4 fw-semibold text-xs sm:text-sm inline-flex items-center gap-1.5"
+          >
+            <CheckCircle2 className="w-4 h-4" />
+            {importingBusy ? 'กำลังนำเข้าบัญชี...' : 'ยืนยันนำเข้าบัญชี & อนุมัติ'}
+          </button>
+        </div>
       </div>
-    </div>
+    </ModalPortal>
   );
 };

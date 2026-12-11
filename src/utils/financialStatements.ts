@@ -5,6 +5,7 @@ import {
   CompanyProfile,
   Expense,
 } from '../types/accounting';
+import { computeAnnualVatSummary } from './vatCompliance';
 
 export type LedgerDraft = Omit<
   AnnualFinancialLedger,
@@ -655,9 +656,16 @@ export function buildLiveLedgerFromApp(
     Number((officeCost * 0.2).toFixed(2))
   );
 
+  const vatSummary = computeAnnualVatSummary(fiscalYearCe, documents, expenses);
+  const vatPayableLiability =
+    vatSummary.netVatPosition > 0 ? Number(vatSummary.netVatPosition.toFixed(2)) : 0;
+  const vatCreditReceivable =
+    vatSummary.netVatPosition < 0 ? Number(Math.abs(vatSummary.netVatPosition).toFixed(2)) : 0;
+
   const prevMetrics = prevYearLedger ? computeStatementMetrics(prevYearLedger) : null;
   const prevEndingCash = prevMetrics?.cashAndEquivalents ?? 690783.73;
-  const netCashFlowApprox = serviceRevenue - costOfServices - sellingExpenses - adminExpenses;
+  const netCashFlowApprox =
+    serviceRevenue - costOfServices - sellingExpenses - adminExpenses + vatSummary.netVatPosition;
   const estimatedCashTotal = Math.max(
     0,
     Number((prevEndingCash + netCashFlowApprox - tradeReceivables).toFixed(2))
@@ -675,7 +683,7 @@ export function buildLiveLedgerFromApp(
     tradeReceivables,
     accruedInterestReceivable: prevYearLedger?.accruedInterestReceivable ?? 8500.0,
     withholdingTaxAsset: 0,
-    revenueDeptReceivable: whtDeductedByClients,
+    revenueDeptReceivable: Number((whtDeductedByClients + vatCreditReceivable).toFixed(2)),
     prepaidExpenses: 0,
     workInProgress: 0,
     otherCurrentAssets: 0,
@@ -691,7 +699,7 @@ export function buildLiveLedgerFromApp(
     customerDeposits: 0,
     accruedExpenses: prevYearLedger?.accruedExpenses ?? 19000.0,
     withholdingTaxPayable: 0,
-    otherCurrentLiabilities: 0,
+    otherCurrentLiabilities: vatPayableLiability,
     registeredCapitalShares: 10000,
     parValuePerShare: 100,
     paidUpCapital: 1000000.0,
@@ -719,7 +727,7 @@ export function buildLiveLedgerFromApp(
       Math.min(0, prevMetrics?.retainedEarningsEnding ?? -270122.58)
     ),
     taxNonDeductibleAddBack: 0,
-    notesSummary: `ดึงยอดรายการขายและค่าใช้จ่ายจริงจากระบบบัญชีปี พ.ศ. ${fiscalYearCe + 543} (${yearRevenueDocs.length} เอกสารขาย, ${yearExpenses.length} รายจ่าย)`,
+    notesSummary: `ดึงยอดรายการขายและค่าใช้จ่ายจริงจากระบบบัญชีปี พ.ศ. ${fiscalYearCe + 543} (${yearRevenueDocs.length} เอกสารขาย, ${yearExpenses.length} รายจ่าย) | ภ.พ.30: VAT ขาย ฿${vatSummary.outputVat.toFixed(2)} - VAT ซื้อเคลมได้ ฿${vatSummary.inputVatClaimable.toFixed(2)} (${vatSummary.netVatPosition >= 0 ? 'ค้างนำส่ง' : 'เครดิตยกยอด'} ฿${Math.abs(vatSummary.netVatPosition).toFixed(2)}) · VAT ต้องห้ามรวมเป็นค่าใช้จ่ายแล้ว ฿${vatSummary.nonDeductibleVat.toFixed(2)}`,
   };
 }
 

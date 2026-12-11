@@ -32,6 +32,7 @@ import {
   UserCheck,
   Users,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import {
   auth,
@@ -52,6 +53,7 @@ import {
   ServiceCategory,
   Supplier,
   UrgentExpenseRequest,
+  VatTreatment,
   WhtFormType,
   clampString,
 } from '../types/accounting';
@@ -71,6 +73,10 @@ import {
 } from '../utils/receiptOcrClient';
 import { validateThaiTaxId, WHT_INCOME_CATALOG } from '../utils/whtCompliance';
 import {
+  computeExpenseWithVatTreatment,
+  resolveExpenseVatBreakdown,
+} from '../utils/vatCompliance';
+import {
   closeSwal,
   confirmDelete,
   showUploadLoading,
@@ -84,6 +90,7 @@ import {
   MultiPageScanResult,
 } from '../components/MultiPageScannerModal';
 import { ThaiDatePickerField } from '../components/ThaiDatePickerField';
+import { ModalPortal } from '../components/ModalPortal';
 import { ThaiText } from '../components/ThaiText';
 import { UrgentRequestEditModal } from '../components/UrgentRequestEditModal';
 import { UrgentRequestImportModal } from '../components/UrgentRequestImportModal';
@@ -204,6 +211,9 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
     notifyLineOnSave: true,
   });
   const [amountInput, setAmountInput] = useState<string>('');
+  const [amountMode, setAmountMode] = useState<'before_vat' | 'gross_total'>('gross_total');
+  const [vatTreatment, setVatTreatment] = useState<VatTreatment>('none');
+  const [grossIncludesWhtDeduction, setGrossIncludesWhtDeduction] = useState<boolean>(false);
 
   const emergencyExpenses = useMemo(
     () => expenses.filter((e) => Boolean(e.isEmergencyCash)),
@@ -246,14 +256,24 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
     );
   }, [emergencyExpenses]);
 
-  const rawVat = Number(((form.amount * form.vatRate) / 100).toFixed(2));
-  const foldNonDeductibleVat = vatNonDeductible && form.vatRate > 0;
-  const effectiveExpenseAmount = foldNonDeductibleVat
-    ? Number((form.amount + rawVat).toFixed(2))
-    : form.amount;
-  const computedVat = foldNonDeductibleVat ? 0 : rawVat;
-  const computedWht = Number(((form.amount * form.whtRate) / 100).toFixed(2));
-  const computedNetPaid = Number((effectiveExpenseAmount + computedVat - computedWht).toFixed(2));
+  const calcResult = useMemo(
+    () =>
+      computeExpenseWithVatTreatment({
+        amountMode,
+        rawAmount: Number(form.amount) || 0,
+        vatTreatment,
+        vatRateInput: Number(form.vatRate) || 0,
+        whtRate: Number(form.whtRate) || 0,
+        grossIncludesWhtDeduction,
+      }),
+    [amountMode, form.amount, form.vatRate, form.whtRate, vatTreatment, grossIncludesWhtDeduction]
+  );
+  const rawVat = calcResult.rawVatAmount;
+  const foldNonDeductibleVat = calcResult.vatTreatment === 'non_deductible' && rawVat > 0;
+  const effectiveExpenseAmount = calcResult.accountingAmount;
+  const computedVat = calcResult.claimableVatAmount;
+  const computedWht = calcResult.whtAmount;
+  const computedNetPaid = calcResult.netPaid;
 
   const handleSetupOverheadInfrastructure = async (selectInModal?: 'selling' | 'admin') => {
     const uid = auth.currentUser?.uid;
@@ -349,11 +369,17 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
     setOcrNote('');
     setOcrUnreadableFields([]);
     setAmountInput('');
+    setAmountMode('gross_total');
+    setVatTreatment('none');
     setVatNonDeductible(false);
+    setGrossIncludesWhtDeduction(false);
     setShowModal(true);
   };
 
   const openEditModal = (exp: Expense) => {
+    const breakdown = resolveExpenseVatBreakdown(exp);
+    const seedInput =
+      breakdown.treatment === 'non_deductible' ? breakdown.grossTotal : breakdown.baseBeforeVat;
     setEditingExpense(exp);
     setForm({
       projectId: exp.projectId,
@@ -369,8 +395,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       categoryName: exp.categoryName || '',
       description: exp.description,
       urgencyReason: exp.urgencyReason || '',
-      amount: exp.amount,
-      vatRate: exp.vatRate,
+      amount: seedInput,
+      vatRate: breakdown.effectiveVatRate,
       whtRate: exp.whtRate,
       paymentDate: exp.paymentDate,
       receiptUrl: exp.receiptUrl || '',
@@ -383,11 +409,14 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       emergencyStatus: exp.emergencyStatus || 'pending_reimburse',
       notifyLineOnSave: false,
     });
-    setAmountInput(exp.amount > 0 ? String(exp.amount) : '');
+    setAmountMode(breakdown.treatment === 'non_deductible' ? 'gross_total' : 'before_vat');
+    setVatTreatment(breakdown.treatment);
+    setVatNonDeductible(breakdown.treatment === 'non_deductible');
+    setGrossIncludesWhtDeduction(false);
+    setAmountInput(seedInput > 0 ? String(seedInput) : '');
     setOcrStatus('idle');
     setOcrNote('');
     setOcrUnreadableFields([]);
-    setVatNonDeductible(false);
     setShowModal(true);
   };
 
@@ -476,6 +505,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
           ? taxCheck.detectedEntityType
           : undefined;
 
+    const nextVatRate = d.vatRate > 0 ? d.vatRate : undefined;
+    if (nextVatRate && nextVatRate > 0) {
+      setVatTreatment((prev) => (prev === 'none' ? 'deductible' : prev));
+    }
+    setAmountMode('before_vat');
     setForm((prev) => ({
       ...prev,
       supplierName: d.vendorName || prev.supplierName,
@@ -484,7 +518,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       paymentDate: d.receiptDate || prev.paymentDate,
       description: d.description || prev.description,
       amount: extractedAmount > 0 ? extractedAmount : prev.amount,
-      vatRate: d.vatRate > 0 ? d.vatRate : prev.vatRate,
+      vatRate: nextVatRate ?? prev.vatRate,
       whtRate: d.whtRate > 0 ? d.whtRate : prev.whtRate,
     }));
     if (extractedAmount > 0) {
@@ -547,13 +581,13 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         setOcrStatus('scanning');
         setOcrNote('กำลังอ่านข้อความและยอดเงินจากรูปใบเสร็จด้วย AI...');
         const [url, ocrRes] = await Promise.all([urlPromise, scanReceiptFile(file)]);
-        setForm((prev) => ({ ...prev, receiptUrl: url }));
+        setForm((prev) => ({ ...prev, receiptUrl: clampString(url, 59500) }));
         closeSwal();
         applyOcrDataToForm(ocrRes);
         toastSuccess('แนบรูปใบเสร็จและดึงข้อมูลเบื้องต้นแล้ว');
       } else {
         const url = await urlPromise;
-        setForm((prev) => ({ ...prev, [targetField]: url }));
+        setForm((prev) => ({ ...prev, [targetField]: clampString(url, 59500) }));
         closeSwal();
         toastSuccess('แนบรูปภาพหน้างานเรียบร้อยแล้ว');
       }
@@ -618,10 +652,12 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
               : 'PND53'
           : 'NONE';
 
-      const finalDescription =
-        foldNonDeductibleVat && !description.includes('VAT ต้องห้าม')
-          ? clampString(`${description} [รวม VAT ต้องห้ามเป็นค่าใช้จ่าย]`, FIELD_LIMITS.description)
-          : description;
+      const baseCleanDescription = description
+        .replace(/\s*\[รวม\s*VAT\s*ต้องห้ามเป็นค่าใช้จ่าย\]/gi, '')
+        .trim();
+      const finalDescription = foldNonDeductibleVat
+        ? clampString(`${baseCleanDescription} [รวม VAT ต้องห้ามเป็นค่าใช้จ่าย]`, FIELD_LIMITS.description)
+        : clampString(baseCleanDescription, FIELD_LIMITS.description);
 
       const payloadData = {
         projectId: proj.id,
@@ -637,15 +673,18 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         categoryName: clampString(form.categoryName || 'ค่าใช้จ่ายเงินสดฉุกเฉิน', 150),
         description: finalDescription,
         amount: effectiveExpenseAmount,
-        vatRate: foldNonDeductibleVat ? 0 : Number(form.vatRate) || 0,
+        vatRate: calcResult.vatRateStored,
         vatAmount: computedVat,
+        vatTreatment: calcResult.vatTreatment,
+        preVatBaseAmount: calcResult.preVatBaseAmount,
+        nonDeductibleVatAmount: calcResult.nonDeductibleVatAmount,
         whtRate: Number(form.whtRate) || 0,
         whtAmount: computedWht,
         netPaid: computedNetPaid,
         paymentDate: form.paymentDate,
         monthYear: getMonthYearFromDate(form.paymentDate),
-        receiptUrl: form.receiptUrl,
-        extraPhotoUrl: form.extraPhotoUrl,
+        receiptUrl: clampString(form.receiptUrl, 59500),
+        extraPhotoUrl: clampString(form.extraPhotoUrl, 59500),
         scanFileUrl: form.scanFileUrl || '',
         scanFileName: clampString(form.scanFileName, 240),
         scanFileType: clampString(form.scanFileType, 90),
@@ -1339,6 +1378,24 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                     <div className="text-end font-mono-num shrink-0">
                       <div className="text-slate-500">ยอดเบิกคืน</div>
                       <div className="text-base font-bold text-slate-900">฿{formatTHB(exp.netPaid)}</div>
+                      {(() => {
+                        const vb = resolveExpenseVatBreakdown(exp);
+                        if (vb.treatment === 'deductible') {
+                          return (
+                            <div className="text-[10.5px] text-emerald-700 font-semibold">
+                              VAT เคลม: +฿{formatTHB(vb.claimableVat)}
+                            </div>
+                          );
+                        }
+                        if (vb.treatment === 'non_deductible') {
+                          return (
+                            <div className="text-[10.5px] text-amber-800">
+                              ฐาน ฿{formatTHB(vb.baseBeforeVat)} + VAT ต้องห้าม ฿{formatTHB(vb.nonDeductibleVat)}
+                            </div>
+                          );
+                        }
+                        return null;
+                      })()}
                     </div>
                   </div>
 
@@ -1507,11 +1564,31 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
 
                       <td className="px-4 py-3 text-end font-mono-num">
                         <div className="font-bold text-slate-900">฿{formatTHB(exp.netPaid)}</div>
-                        {(exp.vatAmount > 0 || exp.whtAmount > 0) && (
-                          <div className="text-[11px] text-slate-500">
-                            ฐาน ฿{formatTHB(exp.amount)}
-                          </div>
-                        )}
+                        {(() => {
+                          const vb = resolveExpenseVatBreakdown(exp);
+                          if (vb.treatment === 'deductible') {
+                            return (
+                              <div className="text-[11px] text-emerald-700">
+                                ฐาน ฿{formatTHB(vb.baseBeforeVat)} + VAT ฿{formatTHB(vb.claimableVat)}
+                              </div>
+                            );
+                          }
+                          if (vb.treatment === 'non_deductible') {
+                            return (
+                              <div className="text-[11px] text-amber-800">
+                                ฐาน ฿{formatTHB(vb.baseBeforeVat)} + VAT ต้องห้าม ฿{formatTHB(vb.nonDeductibleVat)}
+                              </div>
+                            );
+                          }
+                          if (exp.whtAmount > 0) {
+                            return (
+                              <div className="text-[11px] text-slate-500">
+                                ฐาน ฿{formatTHB(exp.amount)}
+                              </div>
+                            );
+                          }
+                          return null;
+                        })()}
                       </td>
 
                       <td className="px-4 py-3 text-center">
@@ -1628,31 +1705,39 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
 
       {/* Create / Edit Emergency Cash Modal */}
       {showModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl shadow-xl animate-figma-modal overflow-hidden my-auto">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-rose-50/50">
-              <div className="flex-1 text-center ps-6">
-                <h3 className="text-base font-bold text-slate-900 m-0 thai-heading">
+        <ModalPortal zIndex={50} onClose={() => setShowModal(false)}>
+          <div
+            className="bg-white border border-slate-200 rounded-2xl w-full max-w-3xl shadow-2xl animate-figma-modal overflow-hidden max-h-[94dvh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-rose-50/70 shrink-0">
+              <div className="min-w-0">
+                <h3 className="text-sm sm:text-base font-bold text-slate-900 m-0 thai-heading truncate">
                   {editingExpense
                     ? `แก้ไขใบเบิกเงินสดฉุกเฉิน (${editingExpense.emergencyVoucherNo || ''})`
                     : 'บันทึกค่าใช้จ่ายเงินสดฉุกเฉินและสแกนใบเสร็จ'}
                 </h3>
-                <div className="text-xs text-slate-500 mt-0.5">
-                  แนบรูปใบเสร็จเพื่อดึงข้อมูลอัตโนมัติ (พิมพ์เพิ่มได้หากภาพไม่ชัด) พร้อมแจ้ง LINE OA {oaId}
+                <div className="text-xs text-slate-500 mt-0.5 line-clamp-1">
+                  แนบ/เปลี่ยนรูปใบเสร็จเพื่อดึงข้อมูลอัตโนมัติ พร้อมแจ้ง LINE OA {oaId}
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setShowModal(false)}
-                className="btn btn-sm btn-light"
+                aria-label="ปิดหน้าต่าง"
+                className="btn btn-sm btn-light border shrink-0 min-h-[38px] min-w-[38px] inline-flex items-center justify-center"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSave} className="p-5">
+            <form
+              id="emergency-edit-form"
+              onSubmit={handleSave}
+              className="p-4 sm:p-5 overflow-y-auto overscroll-contain flex-1 min-h-0"
+            >
               <div className="row g-3">
-                {/* Camera / Photo Upload + AI Receipt OCR Section (Top for easy scan-first flow) */}
+                {/* Camera / Photo Upload + AI Receipt OCR Section */}
                 <div className="col-12">
                   <div className="border border-blue-200 bg-blue-50/40 rounded-xl p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
@@ -1681,27 +1766,54 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                         </div>
                         {form.receiptUrl ? (
                           <div className="space-y-2">
-                            <img
-                              src={form.receiptUrl}
-                              alt="ตัวอย่างใบเสร็จ"
-                              className="w-full h-32 object-contain rounded bg-slate-50 border border-slate-200"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setForm((prev) => ({ ...prev, receiptUrl: '' }));
-                                setOcrStatus('idle');
-                                setOcrNote('');
-                                setOcrUnreadableFields([]);
-                              }}
-                              className="btn btn-sm btn-outline-danger w-full"
+                            <div
+                              className="rounded border border-slate-200 bg-slate-50 overflow-hidden cursor-pointer"
+                              onClick={() => setPreviewPhotoUrl(form.receiptUrl)}
                             >
-                              ลบรูปใบเสร็จนี้
-                            </button>
+                              <img
+                                src={form.receiptUrl}
+                                alt="ตัวอย่างใบเสร็จ"
+                                referrerPolicy="no-referrer"
+                                className="w-full h-32 object-contain"
+                              />
+                            </div>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setPreviewPhotoUrl(form.receiptUrl)}
+                                className="btn btn-sm btn-outline-secondary text-[11px] inline-flex items-center justify-center gap-1 px-1.5"
+                              >
+                                <ZoomIn className="w-3 h-3" />
+                                ขยาย
+                              </button>
+                              <label className="btn btn-sm btn-outline-primary text-[11px] inline-flex items-center justify-center gap-1 px-1.5 cursor-pointer mb-0">
+                                <Upload className="w-3 h-3" />
+                                เปลี่ยน
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  onChange={(e) => handlePhotoUpload('receiptUrl', e)}
+                                />
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setForm((prev) => ({ ...prev, receiptUrl: '' }));
+                                  setOcrStatus('idle');
+                                  setOcrNote('');
+                                  setOcrUnreadableFields([]);
+                                }}
+                                className="btn btn-sm btn-outline-danger text-[11px] inline-flex items-center justify-center gap-1 px-1.5"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                ลบ
+                              </button>
+                            </div>
                           </div>
                         ) : (
                           <div className="flex flex-wrap gap-2">
-                            <label className="btn btn-sm btn-primary flex-1 inline-flex items-center justify-center gap-1 cursor-pointer">
+                            <label className="btn btn-sm btn-primary flex-1 inline-flex items-center justify-center gap-1 cursor-pointer mb-0">
                               <Camera className="w-3.5 h-3.5" />
                               ถ่ายรูปใบเสร็จ
                               <input
@@ -1712,7 +1824,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                                 onChange={(e) => handlePhotoUpload('receiptUrl', e)}
                               />
                             </label>
-                            <label className="btn btn-sm btn-outline-secondary flex-1 inline-flex items-center justify-center gap-1 cursor-pointer">
+                            <label className="btn btn-sm btn-outline-secondary flex-1 inline-flex items-center justify-center gap-1 cursor-pointer mb-0">
                               <Upload className="w-3.5 h-3.5" />
                               เลือกรูป
                               <input
@@ -1737,26 +1849,53 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                       {/* Extra Evidence Photo */}
                       <div className="border border-slate-200 rounded-lg p-3 bg-white">
                         <div className="text-xs font-bold text-slate-700 mb-2">
-                          2. รูปภาพหน้างาน / สินค้า (ถ้ามี)
+                          2. รูปภาพหน้างาน / สินค้า / สลิป (ถ้ามี)
                         </div>
                         {form.extraPhotoUrl ? (
                           <div className="space-y-2">
-                            <img
-                              src={form.extraPhotoUrl}
-                              alt="ตัวอย่างภาพหน้างาน"
-                              className="w-full h-32 object-contain rounded bg-slate-50 border border-slate-200"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setForm((prev) => ({ ...prev, extraPhotoUrl: '' }))}
-                              className="btn btn-sm btn-outline-danger w-full"
+                            <div
+                              className="rounded border border-slate-200 bg-slate-50 overflow-hidden cursor-pointer"
+                              onClick={() => setPreviewPhotoUrl(form.extraPhotoUrl)}
                             >
-                              ลบรูปหน้างานนี้
-                            </button>
+                              <img
+                                src={form.extraPhotoUrl}
+                                alt="ตัวอย่างภาพหน้างาน"
+                                referrerPolicy="no-referrer"
+                                className="w-full h-32 object-contain"
+                              />
+                            </div>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setPreviewPhotoUrl(form.extraPhotoUrl)}
+                                className="btn btn-sm btn-outline-secondary text-[11px] inline-flex items-center justify-center gap-1 px-1.5"
+                              >
+                                <ZoomIn className="w-3 h-3" />
+                                ขยาย
+                              </button>
+                              <label className="btn btn-sm btn-outline-primary text-[11px] inline-flex items-center justify-center gap-1 px-1.5 cursor-pointer mb-0">
+                                <Upload className="w-3 h-3" />
+                                เปลี่ยน
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  onChange={(e) => handlePhotoUpload('extraPhotoUrl', e)}
+                                />
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => setForm((prev) => ({ ...prev, extraPhotoUrl: '' }))}
+                                className="btn btn-sm btn-outline-danger text-[11px] inline-flex items-center justify-center gap-1 px-1.5"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                ลบ
+                              </button>
+                            </div>
                           </div>
                         ) : (
                           <div className="flex flex-wrap gap-2">
-                            <label className="btn btn-sm btn-outline-primary flex-1 inline-flex items-center justify-center gap-1 cursor-pointer">
+                            <label className="btn btn-sm btn-outline-primary flex-1 inline-flex items-center justify-center gap-1 cursor-pointer mb-0">
                               <Camera className="w-3.5 h-3.5" />
                               ถ่ายรูปหน้างาน
                               <input
@@ -1767,7 +1906,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                                 onChange={(e) => handlePhotoUpload('extraPhotoUrl', e)}
                               />
                             </label>
-                            <label className="btn btn-sm btn-outline-secondary flex-1 inline-flex items-center justify-center gap-1 cursor-pointer">
+                            <label className="btn btn-sm btn-outline-secondary flex-1 inline-flex items-center justify-center gap-1 cursor-pointer mb-0">
                               <Upload className="w-3.5 h-3.5" />
                               เลือกรูป
                               <input
@@ -2107,88 +2246,216 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                   />
                 </div>
 
-                <div className="col-md-4">
-                  <label className="form-label">
-                    จำนวนเงิน (ก่อน VAT) *
-                    {ocrUnreadableFields.includes('amount') && (
-                      <span className="text-amber-700 ms-1">(พิมพ์เพิ่ม)</span>
-                    )}
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    className={`form-control font-mono-num fw-bold ${
-                      ocrUnreadableFields.includes('amount')
-                        ? 'border-amber-400 bg-amber-50/40'
-                        : ''
-                    }`}
-                    required
-                    placeholder="0.00"
-                    value={amountInput}
-                    onChange={(e) => {
-                      const { text, value } = sanitizeDecimalInput(e.target.value);
-                      setAmountInput(text);
-                      setForm({ ...form, amount: value });
-                    }}
-                  />
-                </div>
-                <div className="col-md-4">
-                  <label className="form-label">VAT (%)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    max="30"
-                    step="0.5"
-                    className="form-control font-mono-num"
-                    value={form.vatRate}
-                    onChange={(e) => setForm({ ...form, vatRate: Number(e.target.value) })}
-                  />
-                </div>
-                <div className="col-md-4">
-                  <label className="form-label">หัก ณ ที่จ่าย WHT (%)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    max="30"
-                    step="0.5"
-                    className="form-control font-mono-num"
-                    value={form.whtRate}
-                    onChange={(e) => setForm({ ...form, whtRate: Number(e.target.value) })}
-                  />
-                </div>
-
-                {form.vatRate > 0 && (
-                  <div className="col-12">
-                    <label className="flex items-start gap-2.5 p-2.5 rounded-lg border border-amber-200 bg-amber-50/70 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        className="form-check-input mt-0.5"
-                        checked={vatNonDeductible}
-                        onChange={(e) => setVatNonDeductible(e.target.checked)}
-                      />
-                      <span className="text-xs text-amber-950">
-                        <strong className="block">
-                          VAT ต้องห้าม — รวมยอด VAT (฿{formatTHB(rawVat)}) เข้าเป็นค่าใช้จ่ายทั้งก้อน
-                        </strong>
-                        ใช้กรณีชาร์จ EV / น้ำมันรถส่วนตัว / รถยนต์นั่ง ≤ 10 ที่นั่ง / ค่ารับรองลูกค้า (ไม่นำไปขอคืน ภ.พ.30)
-                        {detectNonDeductibleVatRisk(`${form.description} ${form.supplierName}`).likelyNonDeductible && (
-                          <span className="text-amber-800 font-semibold ms-1">(แนะนำสำหรับรายการนี้)</span>
-                        )}
-                      </span>
-                    </label>
-                  </div>
-                )}
-
+                {/* Amount & VAT Treatment Calculator */}
                 <div className="col-12">
-                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap justify-between gap-2 text-xs font-mono-num">
-                    <span>
-                      ฐานค่าใช้จ่ายลงบัญชี: ฿{formatTHB(effectiveExpenseAmount)}
-                    </span>
-                    <span>VAT ซื้อ: ฿{formatTHB(computedVat)}</span>
-                    <span>WHT: -฿{formatTHB(computedWht)}</span>
-                    <span className="font-bold text-rose-700 text-sm">
-                      ยอดเงินสดเบิกคืนสุทธิ: ฿{formatTHB(computedNetPaid)}
-                    </span>
+                  <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-900">
+                        การกรอกยอดเงินและสิทธิ์ภาษีซื้อ (VAT)
+                      </span>
+                      <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-200/80">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (amountMode !== 'gross_total') {
+                              const gross = calcResult.grossTotal;
+                              setAmountMode('gross_total');
+                              setForm((prev) => ({ ...prev, amount: gross }));
+                              setAmountInput(gross > 0 ? String(gross) : '');
+                            }
+                          }}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border-0 cursor-pointer transition-colors ${
+                            amountMode === 'gross_total'
+                              ? 'bg-teal-700 text-white'
+                              : 'bg-transparent text-slate-700'
+                          }`}
+                        >
+                          ยอดเต็มตามบิล (แยก ÷ 1.07)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (amountMode !== 'before_vat') {
+                              const base = calcResult.preVatBaseAmount;
+                              setAmountMode('before_vat');
+                              setForm((prev) => ({ ...prev, amount: base }));
+                              setAmountInput(base > 0 ? String(base) : '');
+                            }
+                          }}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border-0 cursor-pointer transition-colors ${
+                            amountMode === 'before_vat'
+                              ? 'bg-slate-900 text-white'
+                              : 'bg-transparent text-slate-700'
+                          }`}
+                        >
+                          ยอดก่อน VAT
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="row g-2">
+                      <div className="col-md-5">
+                        <label className="form-label text-xs mb-1">
+                          {amountMode === 'gross_total'
+                            ? 'ยอดเต็มตามบิล / จ่ายจริง *'
+                            : 'จำนวนเงิน (ก่อน VAT) *'}
+                          {ocrUnreadableFields.includes('amount') && (
+                            <span className="text-amber-700 ms-1">(พิมพ์เพิ่ม)</span>
+                          )}
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          className={`form-control font-mono-num fw-bold ${
+                            ocrUnreadableFields.includes('amount')
+                              ? 'border-amber-400 bg-amber-50/40'
+                              : ''
+                          }`}
+                          required
+                          placeholder="0.00"
+                          value={amountInput}
+                          onChange={(e) => {
+                            const { text, value } = sanitizeDecimalInput(e.target.value);
+                            setAmountInput(text);
+                            setForm({ ...form, amount: value });
+                          }}
+                        />
+                      </div>
+                      <div className="col-6 col-md-3">
+                        <label className="form-label text-xs mb-1">VAT (%)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          max="30"
+                          step="0.5"
+                          className="form-control font-mono-num"
+                          value={vatTreatment === 'none' ? 0 : form.vatRate || 7}
+                          onChange={(e) => {
+                            const nextRate = Math.min(30, Math.max(0, Number(e.target.value) || 0));
+                            setForm({ ...form, vatRate: nextRate });
+                            if (nextRate <= 0) {
+                              setVatTreatment('none');
+                              setVatNonDeductible(false);
+                            } else if (vatTreatment === 'none') {
+                              setVatTreatment('deductible');
+                              setVatNonDeductible(false);
+                            }
+                          }}
+                        />
+                      </div>
+                      <div className="col-6 col-md-4">
+                        <label className="form-label text-xs mb-1">หัก ณ ที่จ่าย WHT (%)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          max="30"
+                          step="0.5"
+                          className="form-control font-mono-num"
+                          value={form.whtRate}
+                          onChange={(e) => setForm({ ...form, whtRate: Number(e.target.value) })}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVatTreatment('none');
+                          setVatNonDeductible(false);
+                          setForm((prev) => ({ ...prev, vatRate: 0 }));
+                        }}
+                        className={`p-2 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
+                          vatTreatment === 'none'
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="font-bold">ไม่มี VAT (0%)</div>
+                        <div className={`text-[10.5px] ${vatTreatment === 'none' ? 'text-slate-300' : 'text-slate-500'}`}>
+                          บิลเงินสด / ผู้ขายไม่ได้จด VAT
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVatTreatment('deductible');
+                          setVatNonDeductible(false);
+                          setForm((prev) => ({ ...prev, vatRate: prev.vatRate > 0 ? prev.vatRate : 7 }));
+                        }}
+                        className={`p-2 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
+                          vatTreatment === 'deductible'
+                            ? 'bg-emerald-700 text-white border-emerald-700'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="font-bold">VAT ซื้อเคลมได้ (ภ.พ.30)</div>
+                        <div className={`text-[10.5px] ${vatTreatment === 'deductible' ? 'text-emerald-100' : 'text-slate-500'}`}>
+                          ใบกำกับภาษีเต็มรูปในนามบริษัท
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVatTreatment('non_deductible');
+                          setVatNonDeductible(true);
+                          setForm((prev) => ({ ...prev, vatRate: prev.vatRate > 0 ? prev.vatRate : 7 }));
+                        }}
+                        className={`p-2 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
+                          vatTreatment === 'non_deductible'
+                            ? 'bg-amber-600 text-white border-amber-600'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="font-bold">VAT ต้องห้าม (รวมจ่าย)</div>
+                        <div className={`text-[10.5px] ${vatTreatment === 'non_deductible' ? 'text-amber-100' : 'text-slate-500'}`}>
+                          ชาร์จ EV / รถนั่ง / รับรอง ม.82/5
+                        </div>
+                      </button>
+                    </div>
+
+                    {detectNonDeductibleVatRisk(`${form.description} ${form.supplierName}`).likelyNonDeductible && (
+                      <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                        คำแนะนำภาษีซื้อ: รายการนี้เข้าข่าย <strong>VAT ต้องห้าม (ม.82/5)</strong> แนะนำเลือก &ldquo;VAT ต้องห้าม (รวมจ่าย)&rdquo;
+                      </div>
+                    )}
+
+                    {amountMode === 'gross_total' && (Number(form.whtRate) || 0) > 0 && (
+                      <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          className="form-check-input mt-0"
+                          checked={grossIncludesWhtDeduction}
+                          onChange={(e) => setGrossIncludesWhtDeduction(e.target.checked)}
+                        />
+                        <span>ยอดที่กรอกเป็นยอดจ่ายสุทธิหลังหัก ณ ที่จ่ายแล้ว</span>
+                      </label>
+                    )}
+
+                    <div className="p-3 bg-white border border-slate-200 rounded-lg grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono-num">
+                      <div>
+                        <span className="text-[11px] text-slate-500 block">ฐานก่อน VAT</span>
+                        <strong className="text-slate-900">฿{formatTHB(calcResult.preVatBaseAmount)}</strong>
+                      </div>
+                      <div>
+                        <span className="text-[11px] text-slate-500 block">
+                          {foldNonDeductibleVat ? 'VAT ต้องห้าม (รวมค่าใช้จ่าย)' : 'VAT เคลม ภ.พ.30'}
+                        </span>
+                        <strong className={foldNonDeductibleVat ? 'text-amber-700' : 'text-emerald-700'}>
+                          ฿{formatTHB(foldNonDeductibleVat ? calcResult.nonDeductibleVatAmount : computedVat)}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-[11px] text-slate-500 block">ลงบัญชี / WHT</span>
+                        <strong className="text-slate-900">
+                          ฿{formatTHB(effectiveExpenseAmount)} / -฿{formatTHB(computedWht)}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-[11px] text-rose-700 font-semibold block">เบิกคืนสุทธิ</span>
+                        <strong className="text-rose-700 text-sm">฿{formatTHB(computedNetPaid)}</strong>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -2208,19 +2475,26 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                   </label>
                 </div>
               </div>
+            </form>
 
-              <div className="flex justify-end gap-2 mt-5 pt-3 border-t border-slate-100">
+            {/* Sticky Footer */}
+            <div className="px-4 sm:px-5 py-3 border-t border-slate-200 bg-slate-50/95 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="hidden sm:block text-xs text-slate-600 font-mono-num">
+                เบิกคืนสุทธิ: <strong className="text-rose-700 text-sm">฿{formatTHB(computedNetPaid)}</strong>
+              </div>
+              <div className="flex items-center justify-end gap-2 ms-auto w-full sm:w-auto">
                 <button
                   type="button"
                   onClick={() => setShowModal(false)}
-                  className="btn btn-light border"
+                  className="btn btn-light border text-xs sm:text-sm"
                 >
                   ยกเลิก
                 </button>
                 <button
                   type="submit"
+                  form="emergency-edit-form"
                   disabled={saving}
-                  className="btn btn-danger px-4 fw-semibold inline-flex items-center gap-1.5"
+                  className="btn btn-danger px-4 fw-semibold text-xs sm:text-sm inline-flex items-center gap-1.5"
                 >
                   <FileText className="w-4 h-4" />
                   {saving
@@ -2230,26 +2504,33 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                       : 'บันทึกเอกสารเบิกจ่ายฉุกเฉิน'}
                 </button>
               </div>
-            </form>
+            </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
 
       {/* Quick Project Creation Modal */}
       {showQuickProjModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md shadow-xl animate-figma-modal overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+        <ModalPortal zIndex={55} onClose={() => setShowQuickProjModal(false)}>
+          <div
+            className="bg-white border border-slate-200 rounded-2xl w-full max-w-md shadow-xl animate-figma-modal overflow-hidden max-h-[92dvh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0 bg-slate-50/80">
               <h3 className="text-base font-bold text-slate-900 m-0">สร้างโปรเจกต์ / Event ใหม่</h3>
               <button
                 type="button"
                 onClick={() => setShowQuickProjModal(false)}
-                className="btn btn-sm btn-light"
+                className="btn btn-sm btn-light border"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleQuickProjectCreate} className="p-5 space-y-3">
+            <form
+              id="quick-proj-emergency-form"
+              onSubmit={handleQuickProjectCreate}
+              className="p-4 sm:p-5 space-y-3 overflow-y-auto overscroll-contain flex-1 min-h-0"
+            >
               <div>
                 <label className="form-label">ชื่อ Event / โครงการ *</label>
                 <input
@@ -2279,53 +2560,60 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                   ))}
                 </select>
               </div>
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setShowQuickProjModal(false)}
-                  className="btn btn-light border"
-                >
-                  ยกเลิก
-                </button>
-                <button type="submit" className="btn btn-primary px-4 fw-semibold">
-                  บันทึกโปรเจกต์
-                </button>
-              </div>
             </form>
+            <div className="px-5 py-3 border-t border-slate-200 bg-slate-50/95 flex justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowQuickProjModal(false)}
+                className="btn btn-light border text-xs sm:text-sm"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="submit"
+                form="quick-proj-emergency-form"
+                className="btn btn-primary px-4 fw-semibold text-xs sm:text-sm"
+              >
+                บันทึกโปรเจกต์
+              </button>
+            </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
 
       {/* Photo Lightbox */}
       {previewPhotoUrl && (
-        <div
-          className="fixed inset-0 z-[60] bg-slate-900/80 flex items-center justify-center p-4"
-          onClick={() => setPreviewPhotoUrl(null)}
+        <ModalPortal
+          zIndex={70}
+          variant="lightbox"
+          onClose={() => setPreviewPhotoUrl(null)}
         >
           <div
-            className="bg-white rounded-xl p-3 max-w-2xl w-full shadow-2xl animate-figma-modal"
+            className="bg-white rounded-2xl p-3 sm:p-4 max-w-2xl w-full shadow-2xl animate-figma-modal max-h-[92dvh] flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex justify-between items-center mb-2">
+            <div className="flex justify-between items-center mb-2 shrink-0">
               <span className="text-sm font-bold text-slate-900">
                 หลักฐานรูปภาพค่าใช้จ่ายเงินสดฉุกเฉิน
               </span>
               <button
                 type="button"
                 onClick={() => setPreviewPhotoUrl(null)}
-                className="btn btn-sm btn-light"
+                className="btn btn-sm btn-light border"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <img
-              src={previewPhotoUrl}
-              alt="หลักฐานค่าใช้จ่ายฉุกเฉิน"
-              referrerPolicy="no-referrer"
-              className="w-full max-h-[75vh] object-contain rounded-lg bg-slate-50"
-            />
+            <div className="flex-1 min-h-0 overflow-auto flex items-center justify-center bg-slate-50 rounded-lg">
+              <img
+                src={previewPhotoUrl}
+                alt="หลักฐานค่าใช้จ่ายฉุกเฉิน"
+                referrerPolicy="no-referrer"
+                className="w-full max-h-[75dvh] object-contain rounded-lg"
+              />
+            </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
 
       {/* A4 Emergency Cash Voucher Modal */}

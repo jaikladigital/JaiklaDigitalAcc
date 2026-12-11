@@ -20,6 +20,7 @@ import { formatTHB } from '../utils/formatters';
 import { confirmDelete, toastError, toastSuccess } from '../utils/swal';
 import { formatThaiLineBreaks } from '../utils/thaiText';
 import { ThaiText } from '../components/ThaiText';
+import { ModalPortal } from '../components/ModalPortal';
 
 interface CustomersViewProps {
   customers: Customer[];
@@ -504,21 +505,29 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
 
       {/* Add / Edit Customer Modal (Bootstrap 5 Form) */}
       {showModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl shadow-xl animate-figma-modal overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-              <h3 className="text-base font-bold text-slate-900 m-0">
+        <ModalPortal zIndex={50} onClose={() => setShowModal(false)}>
+          <div
+            className="bg-white border border-slate-200 rounded-2xl w-full max-w-2xl shadow-2xl animate-figma-modal overflow-hidden max-h-[92dvh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/90 shrink-0">
+              <h3 className="text-sm sm:text-base font-bold text-slate-900 m-0">
                 {editing ? 'แก้ไขข้อมูลลูกค้า' : 'เพิ่มข้อมูลลูกค้าใหม่'}
               </h3>
               <button
                 type="button"
                 onClick={() => setShowModal(false)}
-                className="btn btn-sm btn-light"
+                aria-label="ปิดหน้าต่าง"
+                className="btn btn-sm btn-light border shrink-0 min-h-[38px] min-w-[38px] inline-flex items-center justify-center"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleSave} className="p-5">
+            <form
+              id="customer-edit-form"
+              onSubmit={handleSave}
+              className="p-4 sm:p-5 overflow-y-auto overscroll-contain flex-1 min-h-0"
+            >
               <div className="row g-3">
                 <div className="col-md-8">
                   <label className="form-label">ชื่อบริษัท / ชื่อลูกค้า *</label>
@@ -598,22 +607,25 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                   />
                 </div>
               </div>
-
-              <div className="flex justify-end gap-2 mt-5 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setShowModal(false)}
-                  className="btn btn-light border"
-                >
-                  ยกเลิก
-                </button>
-                <button type="submit" className="btn btn-primary px-4 fw-semibold">
-                  {editing ? 'บันทึกการแก้ไข' : 'บันทึกข้อมูลลูกค้า'}
-                </button>
-              </div>
             </form>
+            <div className="px-4 sm:px-5 py-3 border-t border-slate-200 bg-slate-50/95 flex justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowModal(false)}
+                className="btn btn-light border text-xs sm:text-sm"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="submit"
+                form="customer-edit-form"
+                className="btn btn-primary px-4 fw-semibold text-xs sm:text-sm"
+              >
+                {editing ? 'บันทึกการแก้ไข' : 'บันทึกข้อมูลลูกค้า'}
+              </button>
+            </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
     </div>
   );

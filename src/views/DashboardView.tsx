@@ -12,8 +12,8 @@ import {
 import { AlertTriangle, Download, FileSpreadsheet, TrendingUp, ArrowUpRight, ArrowDownRight } from 'lucide-react';
 import { AccountingDocument, Expense, Project } from '../types/accounting';
 import { exportMonthlyBudgetExcel, formatTHB, getMonthYearFromDate } from '../utils/formatters';
+import { getActiveRevenueDocuments, resolveExpenseVatBreakdown } from '../utils/vatCompliance';
 import { toastSuccess } from '../utils/swal';
-import { formatThaiLineBreaks } from '../utils/thaiText';
 import { ThaiText } from '../components/ThaiText';
 
 interface DashboardViewProps {
@@ -45,15 +45,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   // Revenue comes from issued/paid Invoices or Receipts (avoid double counting if REC references INV)
   const revenueDocs = useMemo(() => {
-    const invIdsWithRec = new Set(
-      documents.filter((d) => d.type === 'REC' && d.refDocId && d.status !== 'cancelled').map((d) => d.refDocId)
-    );
-    return documents.filter((d) => {
-      if (d.status === 'cancelled' || d.type === 'QT') return false;
-      if (d.type === 'INV' && invIdsWithRec.has(d.id)) return false;
-      if (selectedYear !== 'all' && !d.docDate?.startsWith(selectedYear)) return false;
-      return true;
-    });
+    const active = getActiveRevenueDocuments(documents);
+    return selectedYear === 'all'
+      ? active
+      : active.filter((d) => d.docDate?.startsWith(selectedYear));
   }, [documents, selectedYear]);
 
   const filteredExpenses = useMemo(() => {
@@ -72,6 +67,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         whtDeductedByClients: number;
         expenses: number;
         vatInput: number;
+        nonDeductibleVat: number;
         whtWithheldFromSuppliers: number;
         netProfit: number;
       }
@@ -86,6 +82,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           whtDeductedByClients: 0,
           expenses: 0,
           vatInput: 0,
+          nonDeductibleVat: 0,
           whtWithheldFromSuppliers: 0,
           netProfit: 0,
         });
@@ -97,15 +94,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       const m = getMonthYearFromDate(d.docDate);
       const row = ensure(m);
       row.revenue += d.subtotal;
-      row.vatOutput += d.vatAmount;
-      row.whtDeductedByClients += d.whtAmount;
+      row.vatOutput += d.vatEnabled ? d.vatAmount : 0;
+      row.whtDeductedByClients += d.whtEnabled ? d.whtAmount : 0;
     });
 
     filteredExpenses.forEach((e) => {
       const m = e.monthYear || getMonthYearFromDate(e.paymentDate);
       const row = ensure(m);
+      const vb = resolveExpenseVatBreakdown(e);
       row.expenses += e.amount;
-      row.vatInput += e.vatAmount;
+      row.vatInput += vb.claimableVat;
+      row.nonDeductibleVat += vb.nonDeductibleVat;
       row.whtWithheldFromSuppliers += e.whtAmount;
     });
 
@@ -124,6 +123,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         whtByClients: acc.whtByClients + r.whtDeductedByClients,
         expenses: acc.expenses + r.expenses,
         vatInput: acc.vatInput + r.vatInput,
+        nonDeductibleVat: acc.nonDeductibleVat + r.nonDeductibleVat,
         whtSuppliers: acc.whtSuppliers + r.whtWithheldFromSuppliers,
         netProfit: acc.netProfit + r.netProfit,
       }),
@@ -133,11 +133,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         whtByClients: 0,
         expenses: 0,
         vatInput: 0,
+        nonDeductibleVat: 0,
         whtSuppliers: 0,
         netProfit: 0,
       }
     );
   }, [monthlyRows]);
+
+  const netVatPosition = Number((totals.vatOutput - totals.vatInput).toFixed(2));
 
   const handleExportExcel = () => {
     exportMonthlyBudgetExcel(
@@ -238,20 +241,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             ฿{formatTHB(totals.revenue)}
           </div>
           <div className="text-xs text-slate-500 mt-1">
-            VAT ขาย: <span className="font-mono-num font-semibold">฿{formatTHB(totals.vatOutput)}</span>
+            VAT ขาย (ภ.พ.30): <span className="font-mono-num font-semibold text-blue-700">฿{formatTHB(totals.vatOutput)}</span>
           </div>
         </div>
 
         <div className="figma-card p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>รายจ่ายโครงการ (ก่อน VAT)</span>
+            <span>รายจ่ายลงบัญชี</span>
             <ArrowDownRight className="w-4 h-4 text-rose-600" />
           </div>
           <div className="text-2xl font-bold text-slate-900 font-mono-num mt-2">
             ฿{formatTHB(totals.expenses)}
           </div>
-          <div className="text-xs text-slate-500 mt-1">
-            VAT ซื้อ: <span className="font-mono-num font-semibold">฿{formatTHB(totals.vatInput)}</span>
+          <div className="text-xs text-slate-500 mt-1 space-y-0.5">
+            <div>
+              VAT เคลมได้: <span className="font-mono-num font-semibold text-emerald-700">฿{formatTHB(totals.vatInput)}</span>
+            </div>
+            {totals.nonDeductibleVat > 0 && (
+              <div className="text-[11px] text-amber-700 font-mono-num">
+                VAT ต้องห้ามรวมจ่ายแล้ว: ฿{formatTHB(totals.nonDeductibleVat)}
+              </div>
+            )}
           </div>
         </div>
 
@@ -357,30 +367,58 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               สรุปสถานะภาษี (Tax Ledger)
             </h2>
             <p className="text-xs text-slate-500 mb-4">
-              เปรียบเทียบ VAT ขาย - VAT ซื้อ และยอดนำส่ง ภ.ง.ด. 3 / 53
+              เปรียบเทียบ VAT ขาย − VAT ซื้อเคลมได้ (ภ.พ.30) และ ภ.ง.ด. 3 / 53
             </p>
 
-            <div className="space-y-3 text-sm">
+            <div className="space-y-2.5 text-sm">
               <div className="flex justify-between items-center py-2 border-b border-slate-100">
                 <span className="text-slate-600">ภาษีขาย (Output VAT)</span>
-                <span className="font-mono-num font-semibold text-slate-900">
+                <span className="font-mono-num font-semibold text-blue-700">
                   ฿{formatTHB(totals.vatOutput)}
                 </span>
               </div>
               <div className="flex justify-between items-center py-2 border-b border-slate-100">
-                <span className="text-slate-600">ภาษีซื้อ (Input VAT)</span>
-                <span className="font-mono-num font-semibold text-slate-900">
+                <span className="text-slate-600">ภาษีซื้อเคลมได้ (Input VAT)</span>
+                <span className="font-mono-num font-semibold text-emerald-700">
                   ฿{formatTHB(totals.vatInput)}
                 </span>
               </div>
-              <div className="flex justify-between items-center py-2.5 bg-slate-50 px-3 rounded-lg">
-                <span className="font-semibold text-slate-800">ส่วนต่าง VAT สุทธิ (ภ.พ.30)</span>
-                <span className="font-mono-num font-bold text-blue-700">
-                  ฿{formatTHB(totals.vatOutput - totals.vatInput)}
+              <div
+                className={`flex justify-between items-center py-2.5 px-3 rounded-lg border ${
+                  netVatPosition > 0
+                    ? 'bg-rose-50/70 border-rose-200'
+                    : netVatPosition < 0
+                      ? 'bg-emerald-50/70 border-emerald-200'
+                      : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <span className="font-semibold text-slate-800 text-xs sm:text-sm">
+                  {netVatPosition > 0
+                    ? 'ภ.พ.30 ต้องยื่นชำระเพิ่ม'
+                    : netVatPosition < 0
+                      ? 'เครดิตภาษีซื้อยกยอด/ขอคืน'
+                      : 'ส่วนต่าง VAT สุทธิ (ภ.พ.30)'}
+                </span>
+                <span
+                  className={`font-mono-num font-bold ${
+                    netVatPosition > 0
+                      ? 'text-rose-700'
+                      : netVatPosition < 0
+                        ? 'text-emerald-700'
+                        : 'text-slate-700'
+                  }`}
+                >
+                  ฿{formatTHB(Math.abs(netVatPosition))}
+                </span>
+              </div>
+              <div className="flex justify-between items-center py-2 border-b border-slate-100 text-xs">
+                <span className="text-slate-600">VAT ต้องห้าม (รวมเป็นค่าใช้จ่าย ม.82/5)</span>
+                <span className="font-mono-num font-semibold text-amber-700">
+                  ฿{formatTHB(totals.nonDeductibleVat)}
                 </span>
               </div>
               <div className="flex justify-between items-center py-2 border-b border-slate-100">
-                <span className="text-slate-600">หัก ณ ที่จ่ายซัพพลายเยอร์ (ต้องนำส่ง)</span>
+                <span className="text-slate-600">หัก ณ ที่จ่ายซัพฯ (ภ.ง.ด. 3/53)</span>
                 <span className="font-mono-num font-semibold text-amber-700">
                   ฿{formatTHB(totals.whtSuppliers)}
                 </span>
@@ -394,8 +432,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
 
-          <div className="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-500">
-            ข้อมูลอัปเดตแบบ Real-time จาก Cloud Firestore
+          <div className="mt-4 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => onNavigate('expenses')}
+              className="font-semibold text-blue-700 hover:underline"
+            >
+              ตรวจรายงานภาษีซื้อ / WHT →
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('documents')}
+              className="font-semibold text-slate-600 hover:underline"
+            >
+              ดูเอกสารภาษีขาย →
+            </button>
           </div>
         </div>
       </div>
@@ -416,46 +467,64 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               ยังไม่มีรายการสำหรับแสดงผล
             </div>
           ) : (
-            monthlyRows.map((r) => (
-              <div key={r.monthYear} className="p-4 space-y-2.5 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono-num font-bold text-sm text-slate-900">{r.monthYear}</span>
-                  <span
-                    className={`font-mono-num font-bold text-sm ${
-                      r.netProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
-                    }`}
-                  >
-                    กำไรสุทธิ ฿{formatTHB(r.netProfit)}
-                  </span>
+            monthlyRows.map((r) => {
+              const rowNetVat = Number((r.vatOutput - r.vatInput).toFixed(2));
+              return (
+                <div key={r.monthYear} className="p-4 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono-num font-bold text-sm text-slate-900">{r.monthYear}</span>
+                    <span
+                      className={`font-mono-num font-bold text-sm ${
+                        r.netProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                      }`}
+                    >
+                      กำไรสุทธิ ฿{formatTHB(r.netProfit)}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 bg-slate-50 rounded-lg p-2.5 border border-slate-100 font-mono-num">
+                    <div>
+                      <span className="text-slate-500 block">รายรับ (ก่อน VAT)</span>
+                      <span className="font-semibold text-slate-900">฿{formatTHB(r.revenue)}</span>
+                    </div>
+                    <div className="text-end">
+                      <span className="text-slate-500 block">VAT ขาย</span>
+                      <span className="text-blue-700 font-semibold">฿{formatTHB(r.vatOutput)}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">รายจ่ายลงบัญชี</span>
+                      <span className="font-semibold text-rose-700">฿{formatTHB(r.expenses)}</span>
+                    </div>
+                    <div className="text-end">
+                      <span className="text-slate-500 block">VAT ซื้อเคลม (ต้องห้าม)</span>
+                      <span className="text-emerald-700 font-semibold">฿{formatTHB(r.vatInput)}</span>
+                      {r.nonDeductibleVat > 0 && (
+                        <span className="block text-[10.5px] text-amber-700">
+                          (ต้องห้าม ฿{formatTHB(r.nonDeductibleVat)})
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">
+                        {rowNetVat > 0 ? 'ภ.พ.30 ชำระ' : rowNetVat < 0 ? 'เครดิต VAT' : 'ภ.พ.30 สุทธิ'}
+                      </span>
+                      <span
+                        className={`font-semibold ${
+                          rowNetVat > 0 ? 'text-rose-700' : rowNetVat < 0 ? 'text-emerald-700' : 'text-slate-600'
+                        }`}
+                      >
+                        ฿{formatTHB(Math.abs(rowNetVat))}
+                      </span>
+                    </div>
+                    <div className="text-end">
+                      <span className="text-slate-500 block">WHT ซัพฯ / ลูกค้าหัก</span>
+                      <span className="text-amber-700 font-semibold">
+                        ฿{formatTHB(r.whtWithheldFromSuppliers)}
+                      </span>
+                    </div>
+                  </div>
                 </div>
-                <div className="grid grid-cols-2 gap-2 bg-slate-50 rounded-lg p-2.5 border border-slate-100 font-mono-num">
-                  <div>
-                    <span className="text-slate-500 block">รายรับ (ก่อน VAT)</span>
-                    <span className="font-semibold text-slate-900">฿{formatTHB(r.revenue)}</span>
-                  </div>
-                  <div className="text-end">
-                    <span className="text-slate-500 block">VAT ขาย</span>
-                    <span className="text-slate-700">฿{formatTHB(r.vatOutput)}</span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block">รายจ่าย</span>
-                    <span className="font-semibold text-rose-700">฿{formatTHB(r.expenses)}</span>
-                  </div>
-                  <div className="text-end">
-                    <span className="text-slate-500 block">VAT ซื้อ</span>
-                    <span className="text-slate-700">฿{formatTHB(r.vatInput)}</span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block">WHT หักซัพฯ</span>
-                    <span className="text-amber-700 font-semibold">฿{formatTHB(r.whtWithheldFromSuppliers)}</span>
-                  </div>
-                  <div className="text-end">
-                    <span className="text-slate-500 block">ลูกค้าหัก WHT</span>
-                    <span className="text-emerald-700 font-semibold">฿{formatTHB(r.whtDeductedByClients)}</span>
-                  </div>
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
 
@@ -467,10 +536,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <th className="px-4 py-3">เดือน (YYYY-MM)</th>
                 <th className="px-4 py-3 text-end">รายรับ (ก่อน VAT)</th>
                 <th className="px-4 py-3 text-end">VAT ขาย</th>
-                <th className="px-4 py-3 text-end">รายจ่าย</th>
-                <th className="px-4 py-3 text-end">VAT ซื้อ</th>
-                <th className="px-4 py-3 text-end">WHT หักซัพฯ</th>
-                <th className="px-4 py-3 text-end">ลูกค้าหัก WHT</th>
+                <th className="px-4 py-3 text-end">รายจ่ายลงบัญชี</th>
+                <th className="px-4 py-3 text-end">VAT ซื้อเคลม / ต้องห้าม</th>
+                <th className="px-4 py-3 text-end">ภ.พ.30 สุทธิ</th>
+                <th className="px-4 py-3 text-end">WHT ซัพฯ</th>
                 <th className="px-4 py-3 text-end">กำไรสุทธิ</th>
               </tr>
             </thead>
@@ -482,36 +551,54 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                monthlyRows.map((r) => (
-                  <tr key={r.monthYear}>
-                    <td className="px-4 py-3 font-mono-num font-semibold text-slate-900">
-                      {r.monthYear}
-                    </td>
-                    <td className="px-4 py-3 text-end font-mono-num">฿{formatTHB(r.revenue)}</td>
-                    <td className="px-4 py-3 text-end font-mono-num text-slate-600">
-                      ฿{formatTHB(r.vatOutput)}
-                    </td>
-                    <td className="px-4 py-3 text-end font-mono-num text-rose-700">
-                      ฿{formatTHB(r.expenses)}
-                    </td>
-                    <td className="px-4 py-3 text-end font-mono-num text-slate-600">
-                      ฿{formatTHB(r.vatInput)}
-                    </td>
-                    <td className="px-4 py-3 text-end font-mono-num text-amber-700">
-                      ฿{formatTHB(r.whtWithheldFromSuppliers)}
-                    </td>
-                    <td className="px-4 py-3 text-end font-mono-num text-emerald-700">
-                      ฿{formatTHB(r.whtDeductedByClients)}
-                    </td>
-                    <td
-                      className={`px-4 py-3 text-end font-mono-num font-bold ${
-                        r.netProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
-                      }`}
-                    >
-                      ฿{formatTHB(r.netProfit)}
-                    </td>
-                  </tr>
-                ))
+                monthlyRows.map((r) => {
+                  const rowNetVat = Number((r.vatOutput - r.vatInput).toFixed(2));
+                  return (
+                    <tr key={r.monthYear}>
+                      <td className="px-4 py-3 font-mono-num font-semibold text-slate-900">
+                        {r.monthYear}
+                      </td>
+                      <td className="px-4 py-3 text-end font-mono-num">฿{formatTHB(r.revenue)}</td>
+                      <td className="px-4 py-3 text-end font-mono-num text-blue-700">
+                        ฿{formatTHB(r.vatOutput)}
+                      </td>
+                      <td className="px-4 py-3 text-end font-mono-num text-rose-700">
+                        ฿{formatTHB(r.expenses)}
+                      </td>
+                      <td className="px-4 py-3 text-end font-mono-num">
+                        <div className="text-emerald-700">฿{formatTHB(r.vatInput)}</div>
+                        {r.nonDeductibleVat > 0 && (
+                          <div className="text-[11px] text-amber-700">
+                            ต้องห้าม ฿{formatTHB(r.nonDeductibleVat)}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-end font-mono-num font-semibold">
+                        <span
+                          className={
+                            rowNetVat > 0
+                              ? 'text-rose-700'
+                              : rowNetVat < 0
+                                ? 'text-emerald-700'
+                                : 'text-slate-500'
+                          }
+                        >
+                          {rowNetVat < 0 ? 'เครดิต ' : ''}฿{formatTHB(Math.abs(rowNetVat))}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-end font-mono-num text-amber-700">
+                        ฿{formatTHB(r.whtWithheldFromSuppliers)}
+                      </td>
+                      <td
+                        className={`px-4 py-3 text-end font-mono-num font-bold ${
+                          r.netProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                        }`}
+                      >
+                        ฿{formatTHB(r.netProfit)}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -520,3 +607,4 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     </div>
   );
 };
+

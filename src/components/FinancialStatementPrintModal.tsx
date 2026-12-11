@@ -7,6 +7,7 @@ import {
   LedgerDraft,
 } from '../utils/financialStatements';
 import { ResponsiveA4Frame } from './ResponsiveA4Frame';
+import { ModalPortal } from './ModalPortal';
 
 interface FinancialStatementPrintModalProps {
   current: LedgerDraft;
@@ -50,7 +51,7 @@ export const FinancialStatementPrintModal: React.FC<FinancialStatementPrintModal
   );
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-xs overflow-y-auto p-3 sm:p-6 flex flex-col items-center">
+    <ModalPortal zIndex={60} variant="printable" onClose={onClose}>
       <div className="no-print w-full max-w-[210mm] flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-4 py-3 mb-4 shadow-sm animate-figma-modal">
         <div className="min-w-0">
           <h3 className="text-base font-bold text-slate-900 m-0 thai-heading">
@@ -639,6 +640,6 @@ export const FinancialStatementPrintModal: React.FC<FinancialStatementPrintModal
           </div>
         </ResponsiveA4Frame>
       </div>
-    </div>
+    </ModalPortal>
   );
 };

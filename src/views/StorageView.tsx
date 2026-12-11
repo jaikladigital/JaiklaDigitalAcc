@@ -63,6 +63,7 @@ import {
   toastSuccess,
 } from '../utils/swal';
 import { formatThaiLineBreaks } from '../utils/thaiText';
+import { ModalPortal } from '../components/ModalPortal';
 import { ThaiText } from '../components/ThaiText';
 
 interface StorageViewProps {
@@ -1636,32 +1637,35 @@ export const StorageView: React.FC<StorageViewProps> = ({
 
       {/* Lightbox Image Preview */}
       {previewPhotoUrl && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-900/80 flex items-center justify-center p-4"
-          onClick={() => setPreviewPhotoUrl(null)}
+        <ModalPortal
+          zIndex={70}
+          variant="lightbox"
+          onClose={() => setPreviewPhotoUrl(null)}
         >
           <div
-            className="bg-white rounded-xl p-3 max-w-2xl w-full shadow-2xl animate-figma-modal"
+            className="bg-white rounded-2xl p-3 sm:p-4 max-w-2xl w-full shadow-2xl animate-figma-modal max-h-[92dvh] flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex justify-between items-center mb-2">
+            <div className="flex justify-between items-center mb-2 shrink-0">
               <span className="text-sm font-bold text-slate-900">ตัวอย่างรูปภาพในคลังข้อมูล</span>
               <button
                 type="button"
                 onClick={() => setPreviewPhotoUrl(null)}
-                className="btn btn-sm btn-light"
+                className="btn btn-sm btn-light border"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <img
-              src={previewPhotoUrl}
-              alt="ตัวอย่างรูปภาพในคลังข้อมูล"
-              referrerPolicy="no-referrer"
-              className="w-full max-h-[75vh] object-contain rounded-lg bg-slate-50"
-            />
+            <div className="flex-1 min-h-0 overflow-auto flex items-center justify-center bg-slate-50 rounded-lg">
+              <img
+                src={previewPhotoUrl}
+                alt="ตัวอย่างรูปภาพในคลังข้อมูล"
+                referrerPolicy="no-referrer"
+                className="w-full max-h-[75dvh] object-contain rounded-lg"
+              />
+            </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
     </div>
   );

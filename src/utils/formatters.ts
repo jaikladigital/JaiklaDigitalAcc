@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import { AccountingDocument, DocumentType, Expense } from '../types/accounting';
+import { resolveExpenseVatBreakdown } from './vatCompliance';
 
 export function formatTHB(amount: number): string {
   if (!Number.isFinite(amount)) return '0.00';
@@ -215,6 +216,7 @@ export function exportMonthlyBudgetExcel(
     whtDeductedByClients: number;
     expenses: number;
     vatInput: number;
+    nonDeductibleVat?: number;
     whtWithheldFromSuppliers: number;
     netProfit: number;
   }>,
@@ -223,16 +225,21 @@ export function exportMonthlyBudgetExcel(
 ) {
   const wb = XLSX.utils.book_new();
 
-  const summarySheetData = summaryRows.map((r) => ({
-    'เดือน (YYYY-MM)': r.monthYear,
-    'รายรับ (ก่อน VAT)': Number(r.revenue.toFixed(2)),
-    'VAT ขาย (7%)': Number(r.vatOutput.toFixed(2)),
-    'ภาษีถูกหัก ณ ที่จ่าย (ลูกค้าหัก)': Number(r.whtDeductedByClients.toFixed(2)),
-    'รายจ่าย (ก่อน VAT)': Number(r.expenses.toFixed(2)),
-    'VAT ซื้อ': Number(r.vatInput.toFixed(2)),
-    'ภาษีหัก ณ ที่จ่าย (หักซัพพลายเยอร์)': Number(r.whtWithheldFromSuppliers.toFixed(2)),
-    'กำไรสุทธิ (ก่อนภาษี)': Number(r.netProfit.toFixed(2)),
-  }));
+  const summarySheetData = summaryRows.map((r) => {
+    const netVat = Number((r.vatOutput - r.vatInput).toFixed(2));
+    return {
+      'เดือน (YYYY-MM)': r.monthYear,
+      'รายรับ (ก่อน VAT)': Number(r.revenue.toFixed(2)),
+      'VAT ขาย (Output VAT)': Number(r.vatOutput.toFixed(2)),
+      'ภาษีถูกหัก ณ ที่จ่าย (ลูกค้าหัก)': Number(r.whtDeductedByClients.toFixed(2)),
+      'รายจ่ายลงบัญชี': Number(r.expenses.toFixed(2)),
+      'VAT ซื้อเคลมได้ (ภ.พ.30)': Number(r.vatInput.toFixed(2)),
+      'VAT ต้องห้าม (รวมเป็นรายจ่ายแล้ว)': Number((r.nonDeductibleVat || 0).toFixed(2)),
+      'VAT สุทธิ ภ.พ.30 (+ต้องนำส่ง / -เครดิตยกยอด)': netVat,
+      'ภาษีหัก ณ ที่จ่าย (หักซัพพลายเยอร์)': Number(r.whtWithheldFromSuppliers.toFixed(2)),
+      'กำไรสุทธิ (ก่อนภาษี)': Number(r.netProfit.toFixed(2)),
+    };
+  });
 
   const docsSheetData = documents.map((d) => ({
     'เลขที่เอกสาร': d.docNumber,
@@ -251,25 +258,37 @@ export function exportMonthlyBudgetExcel(
     'ยอดสุทธิ': d.netPayable,
   }));
 
-  const expSheetData = expenses.map((e) => ({
-    'เดือน': e.monthYear,
-    'วันที่จ่าย': e.paymentDate,
-    'ประเภท': e.isEmergencyCash ? 'เงินสดฉุกเฉิน' : 'รายจ่ายทั่วไป',
-    'เลขที่ใบเบิกฉุกเฉิน': e.emergencyVoucherNo || '-',
-    'ผู้สำรองจ่าย': e.isEmergencyCash
-      ? `${e.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน'}: ${e.payerName || '-'}`
-      : '-',
-    'สถานะเบิกคืนฉุกเฉิน': e.isEmergencyCash ? e.emergencyStatus || 'pending_reimburse' : '-',
-    'โปรเจกต์ / Event': e.eventName,
-    'ซัพพลายเยอร์ / ร้านค้า': e.supplierName,
-    'หมวดหมู่': e.categoryName || '-',
-    'รายละเอียด': e.description,
-    'จำนวนเงิน': e.amount,
-    'VAT': e.vatAmount,
-    'WHT หักไว้': e.whtAmount,
-    'จ่ายสุทธิ': e.netPaid,
-    'เลขที่ 50 ทวิ': e.wht50TawiNo || '-',
-  }));
+  const expSheetData = expenses.map((e) => {
+    const vatInfo = resolveExpenseVatBreakdown(e);
+    return {
+      'เดือน': e.monthYear,
+      'วันที่จ่าย': e.paymentDate,
+      'ประเภท': e.isEmergencyCash ? 'เงินสดฉุกเฉิน' : 'รายจ่ายทั่วไป',
+      'เลขที่ใบเบิกฉุกเฉิน': e.emergencyVoucherNo || '-',
+      'ผู้สำรองจ่าย': e.isEmergencyCash
+        ? `${e.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน'}: ${e.payerName || '-'}`
+        : '-',
+      'สถานะเบิกคืนฉุกเฉิน': e.isEmergencyCash ? e.emergencyStatus || 'pending_reimburse' : '-',
+      'โปรเจกต์ / Event': e.eventName,
+      'ซัพพลายเยอร์ / ร้านค้า': e.supplierName,
+      'เลขผู้เสียภาษีร้านค้า': e.supplierTaxId || '-',
+      'หมวดหมู่': e.categoryName || '-',
+      'รายละเอียด': e.description,
+      'สถานะ VAT ซื้อ':
+        vatInfo.treatment === 'deductible'
+          ? 'ขอคืน ภ.พ.30 ได้'
+          : vatInfo.treatment === 'non_deductible'
+            ? 'VAT ต้องห้าม (รวมเป็นค่าใช้จ่าย)'
+            : 'ไม่มี VAT',
+      'ฐานก่อน VAT': vatInfo.baseBeforeVat,
+      'VAT ซื้อเคลมได้': vatInfo.claimableVat,
+      'VAT ต้องห้าม (รวมในรายจ่าย)': vatInfo.nonDeductibleVat,
+      'ค่าใช้จ่ายลงบัญชี': e.amount,
+      'WHT หักไว้': e.whtAmount,
+      'จ่ายสุทธิ': e.netPaid,
+      'เลขที่ 50 ทวิ': e.wht50TawiNo || '-',
+    };
+  });
 
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summarySheetData), 'Monthly Budget');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(docsSheetData), 'Documents');

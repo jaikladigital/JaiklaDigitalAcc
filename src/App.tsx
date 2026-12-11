@@ -1055,6 +1055,7 @@ function MainApp() {
           {activeTab === 'expenses' && (
             <ExpensesView
               expenses={expenses}
+              documents={documents}
               projects={projects}
               customers={customers}
               suppliers={suppliers}

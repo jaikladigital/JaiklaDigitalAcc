@@ -265,6 +265,7 @@ service cloud.firestore {
           'projectId', 'eventName', 'supplierId', 'supplierName', 'supplierTaxId', 'supplierAddress',
           'payeeEntityType', 'whtFormType', 'whtIncomeCode',
           'categoryId', 'categoryName', 'description', 'amount', 'vatRate', 'vatAmount',
+          'vatTreatment', 'preVatBaseAmount', 'nonDeductibleVatAmount',
           'whtRate', 'whtAmount', 'netPaid', 'paymentDate', 'monthYear', 'receiptUrl', 'extraPhotoUrl',
           'scanFileUrl', 'scanFileName', 'scanFileType', 'scanPageCount', 'scanFileSizeBytes',
           'wht50TawiNo', 'wht50TawiIssued', 'incomeType50Tawi',
@@ -287,6 +288,9 @@ service cloud.firestore {
         && data.amount is number && data.amount >= 0
         && data.vatRate is number && data.vatRate >= 0 && data.vatRate <= 30
         && data.vatAmount is number && data.vatAmount >= 0
+        && (!('vatTreatment' in data) || data.vatTreatment in ['none', 'deductible', 'non_deductible'])
+        && isOptionalNumber(data, 'preVatBaseAmount')
+        && isOptionalNumber(data, 'nonDeductibleVatAmount')
         && data.whtRate is number && data.whtRate >= 0 && data.whtRate <= 30
         && data.whtAmount is number && data.whtAmount >= 0
         && data.netPaid is number && data.netPaid >= 0
@@ -408,7 +412,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'voucherNo', 'payerType', 'payerName', 'submitterLineId', 'submitterEmail',
           'submitterPhone', 'projectName', 'vendorName', 'vendorTaxId', 'description',
-          'urgencyReason', 'amount', 'vatRate', 'vatAmount', 'whtRate', 'whtAmount',
+          'urgencyReason', 'amount', 'vatRate', 'vatAmount', 'vatTreatment', 'whtRate', 'whtAmount',
           'netPaid', 'paymentDate', 'receiptUrl', 'extraPhotoUrl', 'status',
           'importedExpenseId', 'lineNotifiedAt', 'lineNotifyChannel', 'reviewNotes',
           'createdAt', 'updatedAt'
@@ -428,6 +432,7 @@ service cloud.firestore {
         && data.amount is number && data.amount >= 0 && data.amount <= 50000000
         && data.vatRate is number && data.vatRate >= 0 && data.vatRate <= 30
         && data.vatAmount is number && data.vatAmount >= 0
+        && (!('vatTreatment' in data) || data.vatTreatment in ['none', 'deductible', 'non_deductible'])
         && data.whtRate is number && data.whtRate >= 0 && data.whtRate <= 30
         && data.whtAmount is number && data.whtAmount >= 0
         && data.netPaid is number && data.netPaid >= 0 && data.netPaid <= 50000000
@@ -670,6 +675,7 @@ service cloud.firestore {
                   'projectId', 'eventName', 'supplierId', 'supplierName', 'supplierTaxId', 'supplierAddress',
                   'payeeEntityType', 'whtFormType', 'whtIncomeCode',
                   'categoryId', 'categoryName', 'description', 'amount', 'vatRate', 'vatAmount',
+                  'vatTreatment', 'preVatBaseAmount', 'nonDeductibleVatAmount',
                   'whtRate', 'whtAmount', 'netPaid', 'paymentDate', 'monthYear', 'receiptUrl', 'extraPhotoUrl',
                   'scanFileUrl', 'scanFileName', 'scanFileType', 'scanPageCount', 'scanFileSizeBytes',
                   'wht50TawiNo', 'wht50TawiIssued', 'incomeType50Tawi',

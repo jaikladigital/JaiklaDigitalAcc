@@ -42,6 +42,7 @@ import {
   resolveOfficeAddressForYear,
 } from '../utils/financialStatements';
 import { formatThaiLineBreaks } from '../utils/thaiText';
+import { computeAnnualVatSummary, exportVatPurchaseReportExcel } from '../utils/vatCompliance';
 import { toastError, toastSuccess } from '../utils/swal';
 import { FinancialStatementPrintModal } from '../components/FinancialStatementPrintModal';
 import { ThaiText } from '../components/ThaiText';
@@ -126,6 +127,10 @@ export const AnnualReportsView: React.FC<AnnualReportsViewProps> = ({
 
   const cur = useMemo(() => computeStatementMetrics(currentLedger), [currentLedger]);
   const prev = useMemo(() => computeStatementMetrics(previousLedger), [previousLedger]);
+  const annualVat = useMemo(
+    () => computeAnnualVatSummary(currentLedger.fiscalYearCe, documents, expenses),
+    [currentLedger.fiscalYearCe, documents, expenses]
+  );
 
   const updateField = <K extends keyof LedgerDraft>(field: K, value: LedgerDraft[K]) => {
     setDraftOverride((p) => ({
@@ -1550,6 +1555,95 @@ export const AnnualReportsView: React.FC<AnnualReportsViewProps> = ({
 
               <div className="text-[11px] text-slate-500 leading-[1.55]">
                 เงื่อนไข SME (ทุนชำระแล้วไม่เกิน 5 ล้านบาท และรายได้ไม่เกิน 30 ล้านบาท): กำไรสุทธิ 0–300,000 บาทแรก ยกเว้นภาษี 0% · ส่วนที่เกิน 300,000–3,000,000 บาท เสีย 15% · เกิน 3,000,000 บาท เสีย 20%
+              </div>
+            </div>
+          </div>
+
+          {/* Annual VAT P.P.30 Reconciliation Panel */}
+          <div className="figma-card p-4 sm:p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div>
+                <h3 className="text-sm sm:text-base font-bold text-slate-900 m-0">
+                  สรุปภาษีมูลค่าเพิ่ม (ภ.พ.30) ประจำปี พ.ศ. {currentLedger.fiscalYearBe} ({currentLedger.fiscalYearCe})
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5 mb-0">
+                  กระทบยอดภาษีขาย (Output VAT) − ภาษีซื้อเคลมได้ (Input VAT) และ VAT ต้องห้ามตาม ม.82/5 ที่รวมเป็นค่าใช้จ่ายแล้ว
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  exportVatPurchaseReportExcel(
+                    String(currentLedger.fiscalYearCe),
+                    expenses,
+                    documents,
+                    company
+                  )
+                }
+                className="btn btn-sm btn-outline-primary inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 w-full sm:w-auto"
+              >
+                <FileSpreadsheet className="w-4 h-4" />
+                Export รายงานภาษีซื้อ ภ.พ.30 ปี {currentLedger.fiscalYearBe} (.xlsx)
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs font-mono-num">
+              <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200">
+                <div className="text-slate-600 font-sans">ภาษีขายทั้งปี (Output VAT)</div>
+                <div className="text-lg font-bold text-blue-700 mt-1">
+                  ฿{formatTHB(annualVat.outputVat)}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  ฐานรายได้ก่อน VAT: ฿{formatTHB(annualVat.outputBase)}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200">
+                <div className="text-slate-600 font-sans">ภาษีซื้อเคลมได้ (Input VAT ภ.พ.30)</div>
+                <div className="text-lg font-bold text-emerald-700 mt-1">
+                  ฿{formatTHB(annualVat.inputVatClaimable)}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  แยกออกจากต้นทุน/ค่าใช้จ่ายแล้ว (
+                  {annualVat.monthlyRows.reduce((s, r) => s + r.deductibleExpenses.length, 0)} รายการ)
+                </div>
+              </div>
+
+              <div
+                className={`p-3 rounded-xl border ${
+                  annualVat.netVatPosition > 0
+                    ? 'bg-rose-50/70 border-rose-200'
+                    : 'bg-teal-50/70 border-teal-200'
+                }`}
+              >
+                <div className="text-slate-600 font-sans">
+                  {annualVat.netVatPosition > 0
+                    ? 'ภ.พ.30 สุทธิต้องนำส่งเพิ่ม'
+                    : annualVat.netVatPosition < 0
+                      ? 'เครดิตภาษีซื้อยกยอด/ลูกหนี้สรรพากร'
+                      : 'ภ.พ.30 สุทธิทั้งปี'}
+                </div>
+                <div
+                  className={`text-lg font-bold mt-1 ${
+                    annualVat.netVatPosition > 0 ? 'text-rose-700' : 'text-teal-700'
+                  }`}
+                >
+                  ฿{formatTHB(Math.abs(annualVat.netVatPosition))}
+                </div>
+                <div className="text-[11px] text-slate-500 font-sans mt-0.5">
+                  เชื่อมโยงเข้าหนี้สิน/ลูกหนี้สรรพากรเมื่อดึงยอดจริง
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200">
+                <div className="text-slate-600 font-sans">VAT ต้องห้าม (รวมเป็นค่าใช้จ่าย ม.82/5)</div>
+                <div className="text-lg font-bold text-amber-800 mt-1">
+                  ฿{formatTHB(annualVat.nonDeductibleVat)}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  รวมในต้นทุน/ค่าใช้จ่ายแล้ว (
+                  {annualVat.monthlyRows.reduce((s, r) => s + r.nonDeductibleExpenses.length, 0)} รายการ)
+                </div>
               </div>
             </div>
           </div>

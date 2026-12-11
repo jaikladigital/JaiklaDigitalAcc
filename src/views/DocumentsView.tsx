@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   addDoc,
   collection,
@@ -56,10 +56,12 @@ import { bahtText } from '../utils/thaiBaht';
 import { confirmDelete, toastError, toastSuccess } from '../utils/swal';
 import { formatThaiLineBreaks } from '../utils/thaiText';
 import { auditDocumentWht, validateThaiTaxId } from '../utils/whtCompliance';
+import { getActiveRevenueDocuments } from '../utils/vatCompliance';
 import { A4DocumentPreview } from '../components/A4DocumentPreview';
 import { ResponsiveA4Frame } from '../components/ResponsiveA4Frame';
 import { ThaiDatePickerField } from '../components/ThaiDatePickerField';
 import { ThaiText } from '../components/ThaiText';
+import { ModalPortal } from '../components/ModalPortal';
 import { EntityLegalType } from '../types/accounting';
 
 interface DocumentsViewProps {
@@ -230,6 +232,14 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
     reason: string;
   } | null>(null);
 
+  const prevModeRef = useRef<'list' | 'editor' | 'preview'>(mode);
+  useEffect(() => {
+    if (prevModeRef.current !== mode) {
+      prevModeRef.current = mode;
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [mode]);
+
   // Open new quotation directly if coming from CustomersView
   useEffect(() => {
     if (preselectedCustomer) {
@@ -256,6 +266,23 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
       );
     });
   }, [documents, typeFilter, issueModeFilter, search]);
+
+  const filteredVatSummary = useMemo(() => {
+    const scopeDocs =
+      typeFilter === 'ALL'
+        ? getActiveRevenueDocuments(filteredDocs)
+        : filteredDocs.filter((d) => d.status !== 'cancelled');
+    return scopeDocs.reduce(
+      (acc, d) => ({
+        count: acc.count + 1,
+        subtotal: acc.subtotal + (Number(d.subtotal) || 0),
+        vatAmount: acc.vatAmount + (d.vatEnabled ? Number(d.vatAmount) || 0 : 0),
+        whtAmount: acc.whtAmount + (d.whtEnabled ? Number(d.whtAmount) || 0 : 0),
+        grandTotal: acc.grandTotal + (Number(d.grandTotal) || 0),
+      }),
+      { count: 0, subtotal: 0, vatAmount: 0, whtAmount: 0, grandTotal: 0 }
+    );
+  }, [filteredDocs, typeFilter]);
 
   const startNewDocument = (type: DocumentType) => {
     if (customers.length === 0) {
@@ -1821,6 +1848,34 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
         </div>
       </div>
 
+      {/* Filtered Output VAT & Revenue Strip */}
+      <div className="figma-card px-4 py-3 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono-num">
+        <div>
+          <span className="text-slate-500 block font-sans">
+            {typeFilter === 'QT'
+              ? `มูลค่าใบเสนอราคา (${filteredVatSummary.count} ใบ)`
+              : typeFilter === 'ALL'
+                ? `ฐานรายได้จริง (ไม่นับ QT/ซ้ำ · ${filteredVatSummary.count} ใบ)`
+                : `ฐานก่อน VAT (${filteredVatSummary.count} ใบ)`}
+          </span>
+          <strong className="text-sm text-slate-900">฿{formatTHB(filteredVatSummary.subtotal)}</strong>
+        </div>
+        <div>
+          <span className="text-slate-500 block font-sans">
+            {typeFilter === 'QT' ? 'ประมาณการ VAT ขาย (7%)' : 'ภาษีขาย (Output VAT ภ.พ.30)'}
+          </span>
+          <strong className="text-sm text-blue-700">฿{formatTHB(filteredVatSummary.vatAmount)}</strong>
+        </div>
+        <div>
+          <span className="text-slate-500 block font-sans">ลูกค้าหัก ณ ที่จ่าย (WHT)</span>
+          <strong className="text-sm text-amber-700">฿{formatTHB(filteredVatSummary.whtAmount)}</strong>
+        </div>
+        <div>
+          <span className="text-slate-500 block font-sans">ยอดรวมทั้งสิ้น (Grand Total)</span>
+          <strong className="text-sm text-emerald-700">฿{formatTHB(filteredVatSummary.grandTotal)}</strong>
+        </div>
+      </div>
+
       {/* Mobile Document Cards (< md) */}
       <div className="md:hidden space-y-3">
         {filteredDocs.length === 0 ? (
@@ -1884,9 +1939,25 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-xs font-mono-num">
-                <span className="text-slate-500">ยอดรวมสุทธิ</span>
+              <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 text-[11px] font-mono-num">
+                <div>
+                  <span className="text-slate-500 block">ก่อน VAT</span>
+                  <span className="font-semibold text-slate-800">฿{formatTHB(d.subtotal)}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">
+                    {d.vatEnabled && d.vatAmount > 0 ? `VAT (${d.vatRate}%)` : 'VAT'}
+                  </span>
+                  <span
+                    className={`font-semibold ${
+                      d.vatEnabled && d.vatAmount > 0 ? 'text-blue-700' : 'text-slate-400'
+                    }`}
+                  >
+                    {d.vatEnabled && d.vatAmount > 0 ? `+฿${formatTHB(d.vatAmount)}` : '฿0.00'}
+                  </span>
+                </div>
                 <div className="text-right">
+                  <span className="text-slate-500 block">รวมทั้งสิ้น</span>
                   <div className="font-bold text-sm text-slate-900">฿{formatTHB(d.grandTotal)}</div>
                   {d.whtEnabled && (
                     <div className="text-[11px] text-amber-700">
@@ -2019,13 +2090,22 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
                       </div>
                     </td>
                     <td className="px-4 py-3 text-end font-mono-num text-slate-700">
-                      ฿{formatTHB(d.subtotal)}
+                      <div>฿{formatTHB(d.subtotal)}</div>
+                      <div
+                        className={`text-[11px] ${
+                          d.vatEnabled && d.vatAmount > 0 ? 'text-blue-700 font-semibold' : 'text-slate-400'
+                        }`}
+                      >
+                        {d.vatEnabled && d.vatAmount > 0
+                          ? `VAT ${d.vatRate}%: +฿${formatTHB(d.vatAmount)}`
+                          : 'ไม่คิด VAT (0%)'}
+                      </div>
                     </td>
                     <td className="px-4 py-3 text-end font-mono-num">
                       <div className="font-bold text-slate-900">฿{formatTHB(d.grandTotal)}</div>
                       {d.whtEnabled && (
                         <div className="text-xs text-amber-700">
-                          รับสุทธิ: ฿{formatTHB(d.netPayable)}
+                          หัก WHT {d.whtRate}% · รับสุทธิ ฿{formatTHB(d.netPayable)}
                         </div>
                       )}
                     </td>
@@ -2124,26 +2204,30 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
 
       {/* Special Revision / Backdated / Advance Modal */}
       {specialRevisionModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-xl shadow-xl animate-figma-modal overflow-hidden my-auto">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
-              <div>
+        <ModalPortal zIndex={50} onClose={() => setSpecialRevisionModal(null)}>
+          <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-xl max-h-[92dvh] flex flex-col shadow-2xl animate-figma-modal overflow-hidden">
+            <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50 shrink-0">
+              <div className="min-w-0">
                 <h3 className="text-base font-bold text-slate-900 m-0">
                   สร้างฉบับแก้ไข / เอกสารย้อนหลัง-ล่วงหน้า
                 </h3>
-                <p className="text-xs text-slate-500 m-0 mt-0.5">
+                <p className="text-xs text-slate-500 m-0 mt-0.5 truncate">
                   คัดลอกจากเอกสาร <strong>{specialRevisionModal.sourceDoc.docNumber}</strong> โดยเก็บต้นฉบับเดิมไว้
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setSpecialRevisionModal(null)}
-                className="btn btn-sm btn-light border"
+                className="btn btn-sm btn-light border shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleConfirmSpecialRevision} className="p-5 space-y-3.5 text-sm">
+            <form
+              id="special-revision-form"
+              onSubmit={handleConfirmSpecialRevision}
+              className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-3.5 text-sm"
+            >
               <div>
                 <label className="form-label">วัตถุประสงค์ของเอกสารชุดนี้</label>
                 <select
@@ -2195,22 +2279,25 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
                   placeholder="เช่น แก้ไขขอบเขตงานย้อนหลัง หรือออกวางบิลล่วงหน้าตามรอบปิดบัญชีลูกค้า"
                 />
               </div>
-
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setSpecialRevisionModal(null)}
-                  className="btn btn-light border"
-                >
-                  ยกเลิก
-                </button>
-                <button type="submit" className="btn btn-primary px-4 fw-semibold">
-                  เปิดแก้ไขเอกสารฉบับใหม่
-                </button>
-              </div>
             </form>
+            <div className="px-4 sm:px-5 py-3 bg-white border-t border-slate-200 flex items-center justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSpecialRevisionModal(null)}
+                className="btn btn-light border"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="submit"
+                form="special-revision-form"
+                className="btn btn-primary px-4 fw-semibold"
+              >
+                เปิดแก้ไขเอกสารฉบับใหม่
+              </button>
+            </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
     </div>
   );

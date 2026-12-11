@@ -247,6 +247,7 @@ export interface AccountingDocument {
 
 export type EmergencyPayerType = 'employee' | 'supplier';
 export type EmergencyCashStatus = 'pending_reimburse' | 'approved' | 'reimbursed';
+export type VatTreatment = 'none' | 'deductible' | 'non_deductible';
 
 export interface Expense {
   id: string;
@@ -265,6 +266,9 @@ export interface Expense {
   amount: number;
   vatRate: number;
   vatAmount: number;
+  vatTreatment?: VatTreatment;
+  preVatBaseAmount?: number;
+  nonDeductibleVatAmount?: number;
   whtRate: number;
   whtAmount: number;
   netPaid: number;
@@ -380,6 +384,7 @@ export interface UrgentExpenseRequest {
   amount: number;
   vatRate: number;
   vatAmount: number;
+  vatTreatment?: VatTreatment;
   whtRate: number;
   whtAmount: number;
   netPaid: number;

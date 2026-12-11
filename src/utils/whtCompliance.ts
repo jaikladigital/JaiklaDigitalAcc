@@ -8,6 +8,7 @@ import {
   WhtFormType,
 } from '../types/accounting';
 import { formatShortDate } from './formatters';
+import { resolveExpenseVatBreakdown } from './vatCompliance';
 
 export interface WhtIncomeCategoryRule {
   code: string;
@@ -207,8 +208,10 @@ export function auditExpenseWht(
   const taxIdCheck = validateThaiTaxId(expense.supplierTaxId);
   const issues: WhtAuditIssue[] = [];
 
+  const preVatBase = resolveExpenseVatBreakdown(expense).baseBeforeVat;
+
   if (expense.whtAmount <= 0 && expense.whtRate <= 0) {
-    if (expense.amount >= 1000 && !expense.isEmergencyCash) {
+    if (preVatBase >= 1000 && !expense.isEmergencyCash) {
       issues.push({
         severity: 'warning',
         message: 'ยอดก่อน VAT ≥ 1,000 บาท — ตรวจสอบว่าเข้าข่ายบริการ/ค่าเช่าที่ต้องหัก ณ ที่จ่ายหรือไม่',
@@ -257,7 +260,7 @@ export function auditExpenseWht(
     });
   }
 
-  if (expense.amount > 0 && expense.amount < 1000) {
+  if (preVatBase > 0 && preVatBase < 1000) {
     issues.push({
       severity: 'warning',
       message:
@@ -352,13 +355,13 @@ export function exportPndAttachmentExcel(
     'วัน/เดือน/ปี ที่จ่าย': formatShortDate(item.expense.paymentDate),
     'ประเภทเงินได้ (ม.40)': item.expense.incomeType50Tawi || 'ค่าจ้างทำของ / ค่าบริการ',
     'อัตราภาษี (%)': item.expense.whtRate,
-    'จำนวนเงินที่จ่าย (ก่อน VAT)': Number(item.expense.amount.toFixed(2)),
+    'จำนวนเงินที่จ่าย (ก่อน VAT)': Number(resolveExpenseVatBreakdown(item.expense).baseBeforeVat.toFixed(2)),
     'จำนวนเงินภาษีที่หักและนำส่ง': Number(item.expense.whtAmount.toFixed(2)),
     'เลขที่หนังสือรับรอง 50 ทวิ': item.expense.wht50TawiNo || 'รอออกเลข',
     'เงื่อนไขการหัก': '1 (หัก ณ ที่จ่าย)',
   }));
 
-  const totalBase = rows.reduce((s, r) => s + r.expense.amount, 0);
+  const totalBase = rows.reduce((s, r) => s + resolveExpenseVatBreakdown(r.expense).baseBeforeVat, 0);
   const totalTax = rows.reduce((s, r) => s + r.expense.whtAmount, 0);
 
   dataRows.push({

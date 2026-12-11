@@ -4,6 +4,7 @@ import {
   AlertCircle,
   ArrowRightCircle,
   Calculator,
+  Camera,
   CheckCircle2,
   FileCheck2,
   Image as ImageIcon,
@@ -12,12 +13,16 @@ import {
   Phone,
   RotateCcw,
   Save,
+  ScanLine,
+  Sparkles,
+  Trash2,
+  Upload,
   UserCheck,
   Users,
   X,
   ZoomIn,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { db, handleFirestoreError, OperationType, uploadAssetFile } from '../firebase';
 import {
   clampString,
   EmergencyPayerType,
@@ -26,6 +31,7 @@ import {
   Supplier,
   UrgentExpenseRequest,
   UrgentRequestStatus,
+  VatTreatment,
 } from '../types/accounting';
 import {
   calculateExpenseAmounts,
@@ -33,7 +39,13 @@ import {
   getTodayISO,
   sanitizeDecimalInput,
 } from '../utils/formatters';
-import { toastError, toastSuccess } from '../utils/swal';
+import {
+  ReceiptOcrData,
+  scanReceiptFile,
+  scanReceiptFromDataUrlOrImage,
+} from '../utils/receiptOcrClient';
+import { closeSwal, showUploadLoading, toastError, toastSuccess } from '../utils/swal';
+import { ModalPortal } from './ModalPortal';
 import { ThaiDatePickerField } from './ThaiDatePickerField';
 
 interface UrgentRequestEditModalProps {
@@ -89,19 +101,38 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
   const [reviewNotes, setReviewNotes] = useState(request.reviewNotes || '');
   const [status, setStatus] = useState<UrgentRequestStatus>(request.status || 'pending_review');
 
-  // Preserve original figures cleanly by defaulting to 'before_vat' with request.amount,
-  // while letting admin switch to 'gross_total' to recalculate from receipt grand total.
+  // Evidence photos editable state
+  const [receiptUrl, setReceiptUrl] = useState<string>(request.receiptUrl || '');
+  const [extraPhotoUrl, setExtraPhotoUrl] = useState<string>(request.extraPhotoUrl || '');
+  const [uploadingPhoto, setUploadingPhoto] = useState<'receiptUrl' | 'extraPhotoUrl' | null>(null);
+  const [ocrScanning, setOcrScanning] = useState(false);
+  const [lastOcrData, setLastOcrData] = useState<ReceiptOcrData | null>(null);
+  const [ocrMessage, setOcrMessage] = useState<string>('');
+  const [syncPhotosToImported, setSyncPhotosToImported] = useState<boolean>(true);
+
   const [amountMode, setAmountMode] = useState<'before_vat' | 'gross_total'>('before_vat');
   const [amountInput, setAmountInput] = useState<string>(
     Number(request.amount) > 0 ? String(Number(request.amount)) : ''
   );
-  const [rawAmountValue, setRawAmountValue] = useState<number>(Math.max(0, Number(request.amount) || 0));
-  const [vatRate, setVatRate] = useState<number>(Math.min(30, Math.max(0, Number(request.vatRate) || 0)));
-  const [whtRate, setWhtRate] = useState<number>(Math.min(30, Math.max(0, Number(request.whtRate) || 0)));
+  const [rawAmountValue, setRawAmountValue] = useState<number>(
+    Math.max(0, Number(request.amount) || 0)
+  );
+  const [vatRate, setVatRate] = useState<number>(
+    Math.min(30, Math.max(0, Number(request.vatRate) || 0))
+  );
+  const [vatTreatment, setVatTreatment] = useState<VatTreatment>(
+    request.vatTreatment ||
+      ((Number(request.vatAmount) || 0) > 0 || (Number(request.vatRate) || 0) > 0
+        ? 'deductible'
+        : 'none')
+  );
+  const [whtRate, setWhtRate] = useState<number>(
+    Math.min(30, Math.max(0, Number(request.whtRate) || 0))
+  );
   const [grossIncludesWhtDeduction, setGrossIncludesWhtDeduction] = useState<boolean>(false);
 
   const [activePhotoTab, setActivePhotoTab] = useState<'receipt' | 'extra'>(
-    request.receiptUrl ? 'receipt' : 'extra'
+    request.receiptUrl ? 'receipt' : request.extraPhotoUrl ? 'extra' : 'receipt'
   );
   const [saving, setSaving] = useState(false);
 
@@ -120,7 +151,6 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
   const handleSwitchAmountMode = (nextMode: 'before_vat' | 'gross_total') => {
     if (nextMode === amountMode) return;
     if (nextMode === 'gross_total') {
-      // Seed total receipt figure from current base + vat so switching doesn't zero out
       const currentGross = Number((calculated.amountBeforeVat + calculated.vatAmount).toFixed(2));
       setAmountMode('gross_total');
       setRawAmountValue(currentGross);
@@ -142,6 +172,123 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
     }
   };
 
+  const applyOcrValues = (data: ReceiptOcrData, overwriteExisting: boolean) => {
+    if (data.vendorName && (overwriteExisting || !vendorName.trim())) {
+      setVendorName(data.vendorName);
+    }
+    if (data.vendorTaxId && (overwriteExisting || !vendorTaxId.trim())) {
+      setVendorTaxId(data.vendorTaxId);
+    }
+    if (data.receiptDate && (overwriteExisting || !paymentDate.trim())) {
+      setPaymentDate(data.receiptDate);
+    }
+    if (data.description && (overwriteExisting || !description.trim())) {
+      setDescription(data.description);
+    }
+    const baseAmt =
+      data.subtotal > 0
+        ? data.subtotal
+        : data.totalAmount > 0
+          ? Number((data.totalAmount - (data.vatAmount || 0)).toFixed(2))
+          : 0;
+    if (baseAmt > 0 && (overwriteExisting || rawAmountValue <= 0)) {
+      setAmountMode('before_vat');
+      setRawAmountValue(baseAmt);
+      setAmountInput(String(baseAmt));
+    }
+    if (data.vatRate > 0 && (overwriteExisting || vatRate <= 0)) {
+      setVatRate(data.vatRate);
+      if (vatTreatment === 'none') setVatTreatment('deductible');
+    }
+    if (data.whtRate > 0 && (overwriteExisting || whtRate <= 0)) {
+      setWhtRate(data.whtRate);
+    }
+  };
+
+  const handleUploadEvidencePhoto = async (
+    targetField: 'receiptUrl' | 'extraPhotoUrl',
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingPhoto(targetField);
+    showUploadLoading(
+      targetField === 'receiptUrl'
+        ? 'กำลังอัปโหลดรูปใบเสร็จ / หลักฐาน...'
+        : 'กำลังอัปโหลดรูปภาพหน้างาน...'
+    );
+    try {
+      const uploadedUrl = await uploadAssetFile(
+        `urgent_requests/${request.voucherNo}/${targetField}_${Date.now()}_${file.name}`,
+        file
+      );
+      const safeUrl = clampString(uploadedUrl, 59500);
+      if (targetField === 'receiptUrl') {
+        setReceiptUrl(safeUrl);
+        setActivePhotoTab('receipt');
+      } else {
+        setExtraPhotoUrl(safeUrl);
+        setActivePhotoTab('extra');
+      }
+      closeSwal();
+      toastSuccess(
+        targetField === 'receiptUrl'
+          ? 'แนบรูปใบเสร็จ / หลักฐานเรียบร้อย'
+          : 'แนบรูปภาพหน้างานเรียบร้อย'
+      );
+
+      if (targetField === 'receiptUrl' && file.type.startsWith('image/')) {
+        setOcrScanning(true);
+        setOcrMessage('กำลังอ่านข้อความจากรูปใบเสร็จด้วย AI...');
+        const ocrRes = await scanReceiptFile(file);
+        setOcrScanning(false);
+        if (ocrRes.ok && ocrRes.data) {
+          setLastOcrData(ocrRes.data);
+          applyOcrValues(ocrRes.data, false);
+          setOcrMessage(
+            ocrRes.data.vendorName || ocrRes.data.totalAmount > 0
+              ? `อ่านข้อมูลจากรูปแล้ว (${ocrRes.data.vendorName || 'ร้านค้า'} · ฿${formatTHB(ocrRes.data.totalAmount || ocrRes.data.subtotal)})`
+              : 'สแกนรูปเรียบร้อย — ตรวจสอบข้อมูลในฟอร์มด้านล่าง'
+          );
+        } else {
+          setLastOcrData(null);
+          setOcrMessage('แนบรูปเรียบร้อย (ไม่สามารถอ่านข้อความอัตโนมัติได้ สามารถพิมพ์แก้ไขเองได้ทันที)');
+        }
+      }
+    } catch (error) {
+      closeSwal();
+      toastError(
+        'อัปโหลดรูปไม่สำเร็จ',
+        error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง'
+      );
+    } finally {
+      setUploadingPhoto(null);
+      e.target.value = '';
+    }
+  };
+
+  const handleScanExistingReceipt = async () => {
+    const targetUrl = activePhotoTab === 'receipt' ? receiptUrl : extraPhotoUrl;
+    if (!targetUrl) return;
+    setOcrScanning(true);
+    setOcrMessage('กำลังอ่านข้อความและยอดเงินจากรูปด้วย AI...');
+    try {
+      const ocrRes = await scanReceiptFromDataUrlOrImage(targetUrl);
+      if (ocrRes.ok && ocrRes.data) {
+        setLastOcrData(ocrRes.data);
+        applyOcrValues(ocrRes.data, false);
+        setOcrMessage(
+          `อ่านข้อมูลสำเร็จ: ${ocrRes.data.vendorName || '-'} · รวม ฿${formatTHB(ocrRes.data.totalAmount || ocrRes.data.subtotal)}`
+        );
+      } else {
+        setLastOcrData(null);
+        setOcrMessage(ocrRes.error || 'ไม่สามารถอ่านข้อความจากรูปภาพนี้ได้');
+      }
+    } finally {
+      setOcrScanning(false);
+    }
+  };
+
   const persistEdits = async (andProceedImport: boolean) => {
     const cleanPayerName = clampString(payerName, FIELD_LIMITS.companyName);
     const cleanPhone = clampString(submitterPhone, FIELD_LIMITS.phone);
@@ -154,6 +301,8 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
     const cleanUrgencyReason = clampString(urgencyReason, 500);
     const cleanReviewNotes = clampString(reviewNotes, 500);
     const cleanPaymentDate = clampString(paymentDate, 30);
+    const cleanReceiptUrl = clampString(receiptUrl, 59500);
+    const cleanExtraPhotoUrl = clampString(extraPhotoUrl, 59500);
 
     if (!cleanPayerName) {
       toastError('กรุณากรอกชื่อผู้ส่งเรื่อง / ผู้สำรองจ่าย');
@@ -197,8 +346,11 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
       return;
     }
 
-    const safeVatRate = Math.min(30, Math.max(0, Number(vatRate) || 0));
+    const safeVatRate =
+      vatTreatment === 'none' ? 0 : Math.min(30, Math.max(0, Number(vatRate) || 0));
     const safeWhtRate = Math.min(30, Math.max(0, Number(whtRate) || 0));
+    const resolvedTreatment: VatTreatment =
+      safeVatRate <= 0 || calculated.vatAmount <= 0 ? 'none' : vatTreatment;
 
     const updatePayload = {
       payerType,
@@ -212,9 +364,12 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
       description: cleanDescription,
       urgencyReason: cleanUrgencyReason,
       reviewNotes: cleanReviewNotes,
+      receiptUrl: cleanReceiptUrl,
+      extraPhotoUrl: cleanExtraPhotoUrl,
       amount: calculated.amountBeforeVat,
       vatRate: safeVatRate,
       vatAmount: calculated.vatAmount,
+      vatTreatment: resolvedTreatment,
       whtRate: safeWhtRate,
       whtAmount: calculated.whtAmount,
       netPaid: calculated.netPaid,
@@ -226,6 +381,18 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
     setSaving(true);
     try {
       await updateDoc(doc(db, 'urgent_requests', request.id), updatePayload);
+
+      if (request.status === 'imported' && request.importedExpenseId && syncPhotosToImported) {
+        try {
+          await updateDoc(doc(db, 'expenses', request.importedExpenseId), {
+            receiptUrl: cleanReceiptUrl,
+            extraPhotoUrl: cleanExtraPhotoUrl,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // Ignore sync failure if linked expense was removed or already locked
+        }
+      }
 
       const updatedRequest: UrgentExpenseRequest = {
         ...request,
@@ -240,9 +407,12 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
         description: cleanDescription,
         urgencyReason: cleanUrgencyReason,
         reviewNotes: cleanReviewNotes,
+        receiptUrl: cleanReceiptUrl,
+        extraPhotoUrl: cleanExtraPhotoUrl,
         amount: calculated.amountBeforeVat,
         vatRate: safeVatRate,
         vatAmount: calculated.vatAmount,
+        vatTreatment: resolvedTreatment,
         whtRate: safeWhtRate,
         whtAmount: calculated.whtAmount,
         netPaid: calculated.netPaid,
@@ -264,24 +434,21 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
     }
   };
 
-  const hasPhotos = Boolean(request.receiptUrl || request.extraPhotoUrl);
-  const currentDisplayedPhoto =
-    activePhotoTab === 'receipt'
-      ? request.receiptUrl || request.extraPhotoUrl
-      : request.extraPhotoUrl || request.receiptUrl;
-
+  const activePhotoUrl = activePhotoTab === 'receipt' ? receiptUrl : extraPhotoUrl;
+  const activeFieldKey: 'receiptUrl' | 'extraPhotoUrl' =
+    activePhotoTab === 'receipt' ? 'receiptUrl' : 'extraPhotoUrl';
   const statusMeta = STATUS_LABELS[status];
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto">
+    <ModalPortal zIndex={50} onClose={onClose}>
       <div
-        className="bg-white border border-slate-200 rounded-2xl w-full max-w-5xl shadow-2xl animate-figma-modal overflow-hidden my-auto max-h-[94vh] flex flex-col"
+        className="bg-white border border-slate-200 rounded-2xl w-full max-w-5xl shadow-2xl animate-figma-modal overflow-hidden max-h-[94dvh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
-        <div className="px-4 sm:px-6 py-3.5 border-b border-slate-200 bg-amber-50/70 flex items-center justify-between gap-3 shrink-0">
+        {/* Sticky Header */}
+        <div className="px-4 sm:px-6 py-3 border-b border-slate-200 bg-amber-50/80 flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
               <h3 className="text-sm sm:text-base font-bold text-slate-900 m-0 thai-heading">
                 ตรวจสอบ &amp; แก้ไขข้อมูลคำขอเบิกด่วน
               </h3>
@@ -292,129 +459,230 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                 {statusMeta.label}
               </span>
             </div>
-            <p className="text-xs text-slate-600 m-0 mt-0.5 thai-prose">
-              เปรียบเทียบกับรูปหลักฐานและแก้ไขคำผิดจากผู้ส่ง (ชื่องาน, ร้านค้า, ยอดเงิน, วันที่) ก่อนนำเข้าบัญชี
+            <p className="text-xs text-slate-600 m-0 mt-0.5 thai-prose line-clamp-1">
+              อัปโหลด/เปรียบเทียบรูปหลักฐาน และแก้คำผิดจากผู้ส่งก่อนนำเข้าบัญชี
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="ปิดหน้าต่าง"
-            className="btn btn-sm btn-light border shrink-0"
+            className="btn btn-sm btn-light border shrink-0 min-h-[38px] min-w-[38px] inline-flex items-center justify-center"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Scrollable Body */}
+        {/* Scrollable Middle Body */}
         <form
+          id="urgent-request-edit-form"
           onSubmit={(e) => {
             e.preventDefault();
             void persistEdits(false);
           }}
-          className="overflow-y-auto p-4 sm:p-6 flex-1"
+          className="overflow-y-auto overscroll-contain p-3.5 sm:p-5 flex-1 min-h-0"
         >
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            {/* Left Column: Attached Receipt / Site Photos Comparison */}
-            <div className="lg:col-span-5 space-y-3">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5">
+            {/* Left Column: Evidence Upload, Preview & Original Snapshot */}
+            <div className="lg:col-span-5 space-y-2.5">
               <div className="border border-slate-200 rounded-xl bg-slate-50/70 p-3 space-y-2.5 lg:sticky lg:top-0">
-                <div className="flex items-center justify-between gap-2">
+                {/* Header & Photo Slot Switcher */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-bold text-slate-800 inline-flex items-center gap-1.5">
                     <ImageIcon className="w-4 h-4 text-rose-700" />
-                    รูปหลักฐานที่ผู้ส่งแนบมา
+                    รูปหลักฐานค่าใช้จ่าย
                   </span>
-                  {request.receiptUrl && request.extraPhotoUrl && (
-                    <div className="inline-flex rounded-lg bg-slate-200/80 p-0.5 text-[11px] font-semibold">
-                      <button
-                        type="button"
-                        onClick={() => setActivePhotoTab('receipt')}
-                        className={`px-2 py-1 rounded-md border-0 cursor-pointer transition-colors ${
-                          activePhotoTab === 'receipt'
-                            ? 'bg-white text-slate-900 shadow-xs'
-                            : 'bg-transparent text-slate-600'
-                        }`}
-                      >
-                        รูปใบเสร็จ
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setActivePhotoTab('extra')}
-                        className={`px-2 py-1 rounded-md border-0 cursor-pointer transition-colors ${
-                          activePhotoTab === 'extra'
-                            ? 'bg-white text-slate-900 shadow-xs'
-                            : 'bg-transparent text-slate-600'
-                        }`}
-                      >
-                        รูปหน้างาน
-                      </button>
-                    </div>
-                  )}
+                  <div className="inline-flex rounded-lg bg-slate-200/80 p-0.5 text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setActivePhotoTab('receipt')}
+                      className={`px-2 py-1 rounded-md border-0 cursor-pointer transition-colors ${
+                        activePhotoTab === 'receipt'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'bg-transparent text-slate-600'
+                      }`}
+                    >
+                      ใบเสร็จ / สลิป {receiptUrl ? '✓' : ''}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActivePhotoTab('extra')}
+                      className={`px-2 py-1 rounded-md border-0 cursor-pointer transition-colors ${
+                        activePhotoTab === 'extra'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'bg-transparent text-slate-600'
+                      }`}
+                    >
+                      รูปหน้างาน {extraPhotoUrl ? '✓' : ''}
+                    </button>
+                  </div>
                 </div>
 
-                {hasPhotos && currentDisplayedPhoto ? (
+                {/* Active Photo Slot Preview or Compact Upload Controls */}
+                {activePhotoUrl ? (
                   <div className="space-y-2">
-                    <div className="relative rounded-lg overflow-hidden border border-slate-200 bg-white">
+                    <div
+                      className="relative rounded-lg overflow-hidden border border-slate-200 bg-white group cursor-pointer"
+                      onClick={() => onEnlargePhoto?.(activePhotoUrl)}
+                    >
                       <img
-                        src={currentDisplayedPhoto}
-                        alt="หลักฐานค่าใช้จ่าย"
+                        src={activePhotoUrl}
+                        alt={activePhotoTab === 'receipt' ? 'หลักฐานใบเสร็จ/สลิป' : 'รูปหน้างาน'}
                         referrerPolicy="no-referrer"
-                        className="w-full max-h-[340px] lg:max-h-[420px] object-contain mx-auto bg-slate-50"
+                        className="w-full max-h-[190px] sm:max-h-[240px] lg:max-h-[340px] object-contain mx-auto bg-slate-50"
                       />
                     </div>
-                    {onEnlargePhoto && (
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-1.5">
+                      {onEnlargePhoto && (
+                        <button
+                          type="button"
+                          onClick={() => onEnlargePhoto(activePhotoUrl)}
+                          className="btn btn-sm btn-outline-secondary inline-flex items-center justify-center gap-1 text-xs"
+                        >
+                          <ZoomIn className="w-3.5 h-3.5" />
+                          ดูรูปขยาย
+                        </button>
+                      )}
+                      <label className="btn btn-sm btn-outline-primary inline-flex items-center justify-center gap-1 text-xs cursor-pointer mb-0">
+                        <Upload className="w-3.5 h-3.5" />
+                        {uploadingPhoto === activeFieldKey ? 'กำลังอัป...' : 'เปลี่ยนรูป'}
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          disabled={uploadingPhoto !== null}
+                          onChange={(e) => void handleUploadEvidencePhoto(activeFieldKey, e)}
+                        />
+                      </label>
+                      {activePhotoTab === 'receipt' && (
+                        <button
+                          type="button"
+                          disabled={ocrScanning}
+                          onClick={() => void handleScanExistingReceipt()}
+                          className="btn btn-sm btn-outline-dark inline-flex items-center justify-center gap-1 text-xs"
+                        >
+                          <ScanLine className="w-3.5 h-3.5" />
+                          {ocrScanning ? 'กำลังอ่าน...' : 'สแกน AI อ่านบิล'}
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => onEnlargePhoto(currentDisplayedPhoto)}
-                        className="btn btn-sm btn-outline-secondary w-full inline-flex items-center justify-center gap-1.5 text-xs"
+                        onClick={() => {
+                          if (activePhotoTab === 'receipt') setReceiptUrl('');
+                          else setExtraPhotoUrl('');
+                        }}
+                        className="btn btn-sm btn-outline-danger inline-flex items-center justify-center gap-1 text-xs"
                       >
-                        <ZoomIn className="w-3.5 h-3.5" />
-                        ขยายดูรูปภาพเต็มหน้าจอ
+                        <Trash2 className="w-3.5 h-3.5" />
+                        ลบรูปนี้
                       </button>
-                    )}
+                    </div>
                   </div>
                 ) : (
-                  <div className="py-10 px-4 text-center border border-dashed border-slate-300 rounded-lg bg-white text-xs text-slate-500">
-                    ผู้ส่งไม่ได้แนบรูปหลักฐานมากับคำขอนี้
+                  <div className="p-3 border border-dashed border-slate-300 rounded-lg bg-white space-y-2">
+                    <div className="text-xs text-slate-600 text-center">
+                      {activePhotoTab === 'receipt'
+                        ? 'ยังไม่มีรูปใบเสร็จ/สลิป — แนบหลักฐานเพิ่มเติมได้ที่นี่'
+                        : 'ยังไม่มีรูปหน้างาน — ถ่ายหรืออัปโหลดภาพเพิ่มเติมได้'}
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="btn btn-sm btn-primary inline-flex items-center justify-center gap-1.5 text-xs cursor-pointer mb-0">
+                        <Camera className="w-3.5 h-3.5" />
+                        {uploadingPhoto === activeFieldKey ? 'กำลังอัป...' : 'ถ่ายรูป'}
+                        <input
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          className="hidden"
+                          disabled={uploadingPhoto !== null}
+                          onChange={(e) => void handleUploadEvidencePhoto(activeFieldKey, e)}
+                        />
+                      </label>
+                      <label className="btn btn-sm btn-outline-secondary inline-flex items-center justify-center gap-1.5 text-xs cursor-pointer mb-0 bg-white">
+                        <Upload className="w-3.5 h-3.5" />
+                        อัปโหลดรูป
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          disabled={uploadingPhoto !== null}
+                          onChange={(e) => void handleUploadEvidencePhoto(activeFieldKey, e)}
+                        />
+                      </label>
+                    </div>
                   </div>
                 )}
 
-                {/* Original submitted summary snapshot */}
-                <div className="p-2.5 rounded-lg bg-white border border-slate-200 text-[11.5px] text-slate-600 space-y-1">
-                  <div className="font-bold text-slate-800">ยอดเดิมที่ส่งมาจากต้นทาง</div>
-                  <div className="flex justify-between font-mono-num">
-                    <span>ก่อน VAT:</span>
-                    <span>฿{formatTHB(request.amount)}</span>
+                {ocrMessage && (
+                  <div className="p-2 rounded-lg bg-blue-50 border border-blue-200 text-[11px] text-blue-900 space-y-1.5">
+                    <div className="flex items-start gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-blue-700 shrink-0 mt-0.5" />
+                      <span>{ocrMessage}</span>
+                    </div>
+                    {lastOcrData && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          applyOcrValues(lastOcrData, true);
+                          toastSuccess('นำค่าที่ AI อ่านได้แทนที่ในฟอร์มแล้ว');
+                        }}
+                        className="btn btn-sm btn-primary py-0.5 px-2 text-[11px]"
+                      >
+                        นำข้อมูลจากรูปนี้ไปแทนที่ในฟอร์มทั้งหมด
+                      </button>
+                    )}
                   </div>
-                  <div className="flex justify-between font-mono-num">
-                    <span>VAT ({request.vatRate}%):</span>
-                    <span>฿{formatTHB(request.vatAmount)}</span>
+                )}
+
+                {/* Compact Original Submitted Summary Snapshot */}
+                <div className="p-2.5 rounded-lg bg-white border border-slate-200 text-[11px] text-slate-600">
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <span className="font-bold text-slate-800">ยอดเดิมที่ส่งมาจากต้นทาง</span>
+                    <span className="font-mono-num font-bold text-slate-900">
+                      สุทธิ ฿{formatTHB(request.netPaid)}
+                    </span>
                   </div>
-                  <div className="flex justify-between font-mono-num">
-                    <span>WHT ({request.whtRate}%):</span>
-                    <span>-฿{formatTHB(request.whtAmount)}</span>
-                  </div>
-                  <div className="flex justify-between font-mono-num font-bold text-slate-900 pt-1 border-t border-slate-100">
-                    <span>ยอดสุทธิเดิม:</span>
-                    <span>฿{formatTHB(request.netPaid)}</span>
+                  <div className="grid grid-cols-3 gap-1.5 font-mono-num text-[10.5px] text-slate-600 pt-1 border-t border-slate-100">
+                    <div>ก่อน VAT: ฿{formatTHB(request.amount)}</div>
+                    <div>
+                      VAT ({request.vatRate}%): ฿{formatTHB(request.vatAmount)}
+                    </div>
+                    <div className="text-end">
+                      WHT ({request.whtRate}%): -฿{formatTHB(request.whtAmount)}
+                    </div>
                   </div>
                 </div>
 
                 {request.status === 'imported' && (
-                  <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-200 text-[11.5px] text-blue-900 leading-relaxed flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
-                    <span>
-                      คำขอนี้ถูกนำเข้าเป็นรายการเบิกจ่ายฉุกเฉินแล้ว การแก้ไขตรงนี้จะปรับข้อมูลอ้างอิงในกล่องคำขอภายนอก (หากต้องการแก้ยอดบัญชีที่นำเข้าแล้ว ให้กดแก้ไขในตารางรายการเบิกจ่ายด้านล่างควบคู่กัน)
-                    </span>
+                  <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-200 text-[11px] text-blue-900 leading-relaxed space-y-1.5">
+                    <div className="flex items-start gap-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 text-blue-700 shrink-0 mt-0.5" />
+                      <span>
+                        คำขอนี้ถูกนำเข้าเป็นรายการบัญชีแล้ว การแก้ไขตรงนี้จะปรับข้อมูลในกล่องคำขอภายนอก
+                      </span>
+                    </div>
+                    {request.importedExpenseId && (
+                      <label className="flex items-center gap-1.5 font-semibold cursor-pointer text-blue-950">
+                        <input
+                          type="checkbox"
+                          className="form-check-input mt-0"
+                          checked={syncPhotosToImported}
+                          onChange={(e) => setSyncPhotosToImported(e.target.checked)}
+                        />
+                        <span>ซิงก์รูปหลักฐานใหม่ไปยังรายการบัญชีที่นำเข้าแล้วด้วย</span>
+                      </label>
+                    )}
                   </div>
                 )}
               </div>
             </div>
 
             {/* Right Column: Editable Form Fields */}
-            <div className="lg:col-span-7 space-y-4">
+            <div className="lg:col-span-7 space-y-3.5">
               {/* Section 1: Submitter & Contact */}
               <div className="p-3.5 rounded-xl border border-slate-200 bg-white space-y-3">
-                <div className="text-xs font-bold text-slate-900 uppercase tracking-wide">
+                <div className="text-xs font-bold text-slate-900 tracking-wide">
                   1. ผู้ส่งเรื่องและช่องทางติดต่อกลับ
                 </div>
 
@@ -422,7 +690,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setPayerType('employee')}
-                    className={`p-2.5 rounded-lg border text-left flex items-center gap-2 transition-colors cursor-pointer ${
+                    className={`p-2 rounded-lg border text-left flex items-center gap-2 transition-colors cursor-pointer ${
                       payerType === 'employee'
                         ? 'bg-slate-900 text-white border-slate-900'
                         : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
@@ -434,7 +702,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setPayerType('supplier')}
-                    className={`p-2.5 rounded-lg border text-left flex items-center gap-2 transition-colors cursor-pointer ${
+                    className={`p-2 rounded-lg border text-left flex items-center gap-2 transition-colors cursor-pointer ${
                       payerType === 'supplier'
                         ? 'bg-slate-900 text-white border-slate-900'
                         : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
@@ -445,7 +713,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                   </button>
                 </div>
 
-                <div className="row g-2.5">
+                <div className="row g-2">
                   <div className="col-sm-6">
                     <label className="form-label text-xs mb-1">
                       {payerType === 'supplier' ? 'ชื่อซัพพลายเยอร์ / บริษัท *' : 'ชื่อ-นามสกุล ผู้ส่งเรื่อง *'}
@@ -500,11 +768,11 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
 
               {/* Section 2: Project, Date, Vendor & Description */}
               <div className="p-3.5 rounded-xl border border-slate-200 bg-white space-y-3">
-                <div className="text-xs font-bold text-slate-900 uppercase tracking-wide">
+                <div className="text-xs font-bold text-slate-900 tracking-wide">
                   2. ชื่องาน, วันที่, ร้านค้า และรายละเอียดค่าใช้จ่าย
                 </div>
 
-                <div className="row g-2.5">
+                <div className="row g-2">
                   <div className="col-12">
                     <label className="form-label text-xs mb-1">ชื่องาน / โปรเจกต์ / Event *</label>
                     <input
@@ -672,9 +940,12 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                       step="0.5"
                       className="form-control form-control-sm font-mono-num text-sm"
                       value={vatRate}
-                      onChange={(e) =>
-                        setVatRate(Math.min(30, Math.max(0, Number(e.target.value) || 0)))
-                      }
+                      onChange={(e) => {
+                        const nextRate = Math.min(30, Math.max(0, Number(e.target.value) || 0));
+                        setVatRate(nextRate);
+                        if (nextRate <= 0) setVatTreatment('none');
+                        else if (vatTreatment === 'none') setVatTreatment('deductible');
+                      }}
                     />
                   </div>
                   <div className="col-6 col-sm-3">
@@ -693,12 +964,65 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                   </div>
                 </div>
 
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVatTreatment('none');
+                      setVatRate(0);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer text-left ${
+                      vatTreatment === 'none' || vatRate <= 0
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-700 border-slate-300'
+                    }`}
+                  >
+                    ไม่มี VAT (0%)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVatTreatment('deductible');
+                      if (vatRate <= 0) setVatRate(7);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer text-left ${
+                      vatTreatment === 'deductible' && vatRate > 0
+                        ? 'bg-emerald-700 text-white border-emerald-700'
+                        : 'bg-white text-slate-700 border-slate-300'
+                    }`}
+                  >
+                    VAT ซื้อเคลมได้ (ภ.พ.30)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVatTreatment('non_deductible');
+                      if (vatRate <= 0) setVatRate(7);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer text-left ${
+                      vatTreatment === 'non_deductible' && vatRate > 0
+                        ? 'bg-amber-600 text-white border-amber-600'
+                        : 'bg-white text-slate-700 border-slate-300'
+                    }`}
+                  >
+                    VAT ต้องห้าม (รวมค่าใช้จ่าย)
+                  </button>
+                </div>
+
                 {amountMode === 'gross_total' && (
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setVatRate((prev) => (prev === 7 ? 0 : 7))}
+                        onClick={() => {
+                          if (vatRate === 7) {
+                            setVatRate(0);
+                            setVatTreatment('none');
+                          } else {
+                            setVatRate(7);
+                            if (vatTreatment === 'none') setVatTreatment('deductible');
+                          }
+                        }}
                         className={`px-2 py-1 rounded border text-[11px] font-semibold cursor-pointer ${
                           vatRate === 7
                             ? 'bg-teal-700 text-white border-teal-700'
@@ -745,8 +1069,20 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                     </div>
                   </div>
                   <div>
-                    <div className="text-[11px] text-slate-500">VAT ({vatRate}%)</div>
-                    <div className="font-bold text-slate-900">+฿{formatTHB(calculated.vatAmount)}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {vatTreatment === 'non_deductible' && calculated.vatAmount > 0
+                        ? `VAT ต้องห้าม (${vatRate}%)`
+                        : `VAT (${vatRate}%)`}
+                    </div>
+                    <div
+                      className={`font-bold ${
+                        vatTreatment === 'non_deductible' && calculated.vatAmount > 0
+                          ? 'text-amber-700'
+                          : 'text-slate-900'
+                      }`}
+                    >
+                      +฿{formatTHB(calculated.vatAmount)}
+                    </div>
                   </div>
                   <div>
                     <div className="text-[11px] text-slate-500">WHT ({whtRate}%)</div>
@@ -766,7 +1102,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="form-label text-xs font-bold text-blue-950 m-0 inline-flex items-center gap-1.5">
                     <FileCheck2 className="w-3.5 h-3.5 text-blue-700" />
-                    หมายเหตุการปรับปรุงข้อมูลโดยฝ่ายบัญชี (reviewNotes)
+                    หมายเหตุการปรับปรุงข้อมูลโดยฝ่ายบัญชี
                   </label>
                   <button
                     type="button"
@@ -788,7 +1124,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                   className="form-control form-control-sm text-xs bg-white"
                   value={reviewNotes}
                   onChange={(e) => setReviewNotes(e.target.value)}
-                  placeholder="บันทึกเหตุผลการปรับแก้ เช่น แก้ตัวสะกดชื่อร้านค้า / ปรับยอดก่อน VAT ให้ตรงกับใบกำกับภาษี"
+                  placeholder="บันทึกเหตุผลการปรับแก้ เช่น แก้ตัวสะกดชื่อร้านค้า / แนบรูปใบเสร็จเพิ่ม"
                 />
 
                 {request.status === 'rejected' && (
@@ -802,17 +1138,20 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                       }
                     />
                     <RotateCcw className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                    <span>
-                      คืนสถานะคำขอนี้กลับเป็น &ldquo;รอตรวจสอบ (pending_review)&rdquo; เพื่อนำเข้าบัญชี
-                    </span>
+                    <span>คืนสถานะคำขอนี้กลับเป็น &ldquo;รอตรวจสอบ&rdquo; เพื่อนำเข้าบัญชี</span>
                   </label>
                 )}
               </div>
             </div>
           </div>
+        </form>
 
-          {/* Footer Buttons */}
-          <div className="flex flex-wrap items-center justify-end gap-2 mt-5 pt-4 border-t border-slate-200">
+        {/* Sticky Footer Action Bar */}
+        <div className="px-4 sm:px-6 py-3 border-t border-slate-200 bg-slate-50/95 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="hidden sm:block text-xs text-slate-600 font-mono-num">
+            ยอดสุทธิใหม่: <strong className="text-rose-700 text-sm">฿{formatTHB(calculated.netPaid)}</strong>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2 ms-auto w-full sm:w-auto">
             <button
               type="button"
               onClick={onClose}
@@ -824,8 +1163,9 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
 
             <button
               type="submit"
+              form="urgent-request-edit-form"
               disabled={saving}
-              className="btn btn-primary px-4 fw-semibold text-xs sm:text-sm inline-flex items-center gap-1.5"
+              className="btn btn-primary px-3.5 sm:px-4 fw-semibold text-xs sm:text-sm inline-flex items-center gap-1.5"
             >
               <Save className="w-4 h-4" />
               {saving ? 'กำลังบันทึก...' : 'บันทึกการแก้ไข'}
@@ -836,16 +1176,16 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                 type="button"
                 disabled={saving}
                 onClick={() => void persistEdits(true)}
-                className="btn btn-success px-4 fw-semibold text-xs sm:text-sm inline-flex items-center gap-1.5"
+                className="btn btn-success px-3.5 sm:px-4 fw-semibold text-xs sm:text-sm inline-flex items-center gap-1.5"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>บันทึก &amp; นำเข้าบัญชีอนุมัติ</span>
+                <span>บันทึก &amp; นำเข้าบัญชี</span>
                 <ArrowRightCircle className="w-4 h-4" />
               </button>
             )}
           </div>
-        </form>
+        </div>
       </div>
-    </div>
+    </ModalPortal>
   );
 };
