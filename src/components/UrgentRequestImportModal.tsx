@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { addDoc, collection, doc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { collection, doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import {
   AlertTriangle,
   Building2,
@@ -12,7 +12,7 @@ import {
   Tag,
   X,
 } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db } from '../firebase';
 import {
   CompanyProfile,
   Customer,
@@ -177,17 +177,17 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
   const hasVat = (Number(request.vatAmount) || 0) > 0 || (Number(request.vatRate) || 0) > 0;
 
   const accountingPreview = useMemo(() => {
-    const baseAmount = Number(request.amount) || 0;
-    const vatRate = Number(request.vatRate) || 0;
-    const vatAmt = Number(request.vatAmount) || 0;
-    const whtRate = Number(request.whtRate) || 0;
-    const whtAmt = Number(request.whtAmount) || 0;
+    const baseAmount = Math.max(0, Number(request.amount) || 0);
+    const vatRate = Math.min(30, Math.max(0, Number(request.vatRate) || 0));
+    const vatAmt = Math.max(0, Number(request.vatAmount) || 0);
+    const whtRate = Math.min(30, Math.max(0, Number(request.whtRate) || 0));
+    const whtAmt = Math.max(0, Number(request.whtAmount) || 0);
 
     const foldVat = hasVat && vatComplianceMode === 'non_deductible';
-    const finalAmount = foldVat ? Number((baseAmount + vatAmt).toFixed(2)) : baseAmount;
+    const finalAmount = foldVat ? Number((baseAmount + vatAmt).toFixed(2)) : Number(baseAmount.toFixed(2));
     const finalVatRate = foldVat ? 0 : vatRate;
-    const finalVatAmount = foldVat ? 0 : vatAmt;
-    const finalNetPaid = Number((finalAmount + finalVatAmount - whtAmt).toFixed(2));
+    const finalVatAmount = foldVat ? 0 : Number(vatAmt.toFixed(2));
+    const finalNetPaid = Math.max(0, Number((finalAmount + finalVatAmount - whtAmt).toFixed(2)));
 
     let resolvedCategoryName = 'ค่าใช้จ่ายเงินสดฉุกเฉิน';
     if (categoryValue.startsWith('__preset__:')) {
@@ -274,12 +274,23 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
     });
   };
 
-  const handleConfirmImport = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const uid = auth.currentUser?.uid;
-    if (!uid) return;
+  const handleConfirmImport = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (importingBusy) return;
 
-    const cleanDesc = descriptionText.trim() || request.description.trim();
+    const uid = auth.currentUser?.uid;
+    if (!uid) {
+      toastError('กรุณาเข้าสู่ระบบใหม่อีกครั้งก่อนนำเข้าบัญชี');
+      return;
+    }
+
+    if (request.status === 'imported' && request.importedExpenseId) {
+      toastError(`รายการ ${request.voucherNo} ถูกนำเข้าบัญชีไปแล้ว`);
+      onClose();
+      return;
+    }
+
+    const cleanDesc = (descriptionText || '').trim() || (request.description || '').trim();
     if (!cleanDesc) {
       toastError('กรุณาระบุรายละเอียดค่าใช้จ่าย');
       return;
@@ -304,7 +315,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
           (overheadKind === 'admin' && !readiness.adminProject));
       const needsPresetCategory = categoryValue.startsWith('__preset__:');
 
-      if (needsOverheadProject || needsPresetCategory || !readiness.isFullyReady && costCenterMode === 'overhead') {
+      if (needsOverheadProject || needsPresetCategory || (!readiness.isFullyReady && costCenterMode === 'overhead')) {
         const infra = await ensureCompanyOverheadInfrastructure({
           uid,
           teamUids,
@@ -339,7 +350,6 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
 
       if (!targetProjectId) {
         toastError('ไม่พบโปรเจกต์ปลายทางสำหรับลงบัญชี กรุณาลองใหม่อีกครั้ง');
-        setImportingBusy(false);
         return;
       }
 
@@ -367,32 +377,40 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       const prefixTag =
         costCenterMode === 'overhead'
           ? `[${overheadKind === 'selling' ? 'ค่าใช้จ่ายขาย/พบลูกค้า' : 'กิจกรรมสำนักงาน'}]`
-          : `[${request.projectName}]`;
+          : `[${request.projectName || targetEventName}]`;
       const vatNoteTag = accountingPreview.foldVat ? ' [รวม VAT ต้องห้ามเป็นค่าใช้จ่าย]' : '';
-      const finalDescription = clampString(
-        `${prefixTag} ${cleanDesc}${vatNoteTag}`,
-        FIELD_LIMITS.description
-      );
+      const finalDescription =
+        clampString(`${prefixTag} ${cleanDesc}${vatNoteTag}`, FIELD_LIMITS.description) ||
+        clampString(cleanDesc, FIELD_LIMITS.description);
 
       const resolvedFormType: WhtFormType = accountingPreview.whtAmt > 0 ? 'PND53' : 'NONE';
-      const payDate = request.paymentDate || getTodayISO();
+      const rawPayDate = clampString(request.paymentDate, 30);
+      const payDate = rawPayDate.length >= 8 ? rawPayDate : getTodayISO();
 
       const expenseVatTreatment: VatTreatment = !hasVat
         ? 'none'
         : accountingPreview.foldVat
           ? 'non_deductible'
           : 'deductible';
-      const baseAmountClean = Number(request.amount) || 0;
-      const rawVatClean = Number(request.vatAmount) || 0;
+      const baseAmountClean = Math.max(0, Number(request.amount) || 0);
+      const rawVatClean = Math.max(0, Number(request.vatAmount) || 0);
 
-      const expenseRef = await addDoc(collection(db, 'expenses'), {
+      const safeEventName =
+        clampString(targetEventName, FIELD_LIMITS.eventName) || 'ค่าใช้จ่ายทั่วไปของบริษัท';
+      const safeSupplierName =
+        clampString(request.vendorName || request.payerName, FIELD_LIMITS.companyName) ||
+        'ไม่ระบุร้านค้า';
+      const safePayerName = clampString(request.payerName, FIELD_LIMITS.companyName) || safeSupplierName;
+      const safePayerType = request.payerType === 'supplier' ? 'supplier' : 'employee';
+
+      const expenseRef = doc(collection(db, 'expenses'));
+      const batch = writeBatch(db);
+
+      batch.set(expenseRef, {
         projectId: targetProjectId,
-        eventName: clampString(targetEventName, FIELD_LIMITS.eventName),
+        eventName: safeEventName,
         supplierId: '',
-        supplierName: clampString(
-          request.vendorName || request.payerName,
-          FIELD_LIMITS.companyName
-        ),
+        supplierName: safeSupplierName,
         supplierTaxId: clampString(request.vendorTaxId || '', FIELD_LIMITS.taxId),
         supplierAddress: '',
         payeeEntityType: 'corporate',
@@ -412,31 +430,33 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         netPaid: accountingPreview.finalNetPaid,
         paymentDate: payDate,
         monthYear: getMonthYearFromDate(payDate),
-        receiptUrl: request.receiptUrl || '',
-        extraPhotoUrl: request.extraPhotoUrl || '',
+        receiptUrl: clampString(request.receiptUrl, 59500),
+        extraPhotoUrl: clampString(request.extraPhotoUrl, 59500),
         wht50TawiNo: '',
         wht50TawiIssued: false,
         incomeType50Tawi: clampString(resolvedCategoryName, 200),
         isEmergencyCash: true,
-        emergencyVoucherNo: request.voucherNo,
-        payerType: request.payerType,
-        payerName: clampString(request.payerName, FIELD_LIMITS.companyName),
+        emergencyVoucherNo: clampString(request.voucherNo, 60),
+        payerType: safePayerType,
+        payerName: safePayerName,
         payerPhone: clampString(contactSummary, 60),
         urgencyReason: clampString(request.urgencyReason || '', 500),
         emergencyStatus: 'approved' as EmergencyCashStatus,
-        lineNotifiedAt: request.lineNotifiedAt || '',
-        lineNotifyChannel: request.lineNotifyChannel || 'public_urgent',
+        lineNotifiedAt: clampString(request.lineNotifiedAt, 50),
+        lineNotifyChannel: clampString(request.lineNotifyChannel || 'public_urgent', 50),
         createdBy: uid,
         teamUids: activeTeam,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
 
-      await updateDoc(doc(db, 'urgent_requests', request.id), {
+      batch.update(doc(db, 'urgent_requests', request.id), {
         status: 'imported',
         importedExpenseId: expenseRef.id,
         updatedAt: serverTimestamp(),
       });
+
+      await batch.commit();
 
       toastSuccess(
         `อนุมัติและนำเข้า ${request.voucherNo} ลงบัญชีเรียบร้อย`,
@@ -445,7 +465,14 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       onImported?.(request.voucherNo);
       onClose();
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `urgent_requests/${request.id}`);
+      console.error('Failed to import urgent request:', error);
+      const errMsg = error instanceof Error ? error.message : 'กรุณาตรวจสอบสิทธิ์ผู้ดูแลระบบและการเชื่อมต่อ';
+      toastError(
+        'ไม่สามารถนำเข้าบัญชีและอนุมัติได้',
+        errMsg.includes('permission') || errMsg.includes('PERMISSION_DENIED')
+          ? 'บัญชีที่เข้าสู่ระบบไม่มีสิทธิ์อนุมัติหรือข้อมูลไม่ผ่านเงื่อนไข กรุณาตรวจสอบอีเมลผู้ดูแลระบบ (jaikladigital@gmail.com)'
+          : errMsg
+      );
     } finally {
       setImportingBusy(false);
     }
@@ -462,7 +489,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm sm:text-base font-bold text-slate-900 m-0">
-                จัดหมวดบัญชี &amp; อนุมัตินำเข้า {request.voucherNo}
+                จัดหมวดบัญชีและอนุมัตินำเข้า {request.voucherNo}
               </h3>
               <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 font-mono-num text-[11px] font-bold">
                 ฿{formatTHB(request.netPaid)}
@@ -486,6 +513,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         {/* Scrollable Body */}
         <form
           id="urgent-import-form"
+          noValidate
           onSubmit={handleConfirmImport}
           className="p-4 sm:p-5 space-y-4 overflow-y-auto overscroll-contain flex-1 min-h-0 text-sm"
         >
@@ -657,7 +685,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
           <div>
             <label className="form-label font-bold text-slate-900 inline-flex items-center gap-1.5">
               <Tag className="w-3.5 h-3.5 text-slate-600" />
-              2. หมวดหมู่ค่าใช้จ่าย (สำหรับลงบัญชี &amp; งบกำไรขาดทุน) *
+              2. หมวดหมู่ค่าใช้จ่าย (สำหรับลงบัญชีและงบกำไรขาดทุน) *
             </label>
             <select
               className="form-select"
@@ -689,7 +717,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
           {/* 3. Description + Business Purpose Chips */}
           <div className="space-y-1.5">
             <label className="form-label mb-0 font-bold text-slate-900">
-              3. รายละเอียดเพื่อลงบัญชี &amp; วัตถุประสงค์ทางธุรกิจ (หลักฐานสรรพากร) *
+              3. รายละเอียดเพื่อลงบัญชีและวัตถุประสงค์ทางธุรกิจ (หลักฐานสรรพากร) *
             </label>
             <input
               type="text"
@@ -769,7 +797,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
                     ฐานค่าใช้จ่าย: ฿{formatTHB(request.amount)} · VAT ซื้อ: ฿{formatTHB(request.vatAmount)}
                   </div>
                   <div className="text-[11px] text-slate-500 mt-0.5">
-                    ใช้เมื่อเป็นใบกำกับภาษีเต็มรูปในนามบริษัท &amp; รถกระบะ/รถเกิน 10 ที่นั่ง
+                    ใช้เมื่อเป็นใบกำกับภาษีเต็มรูปในนามบริษัท และรถกระบะ/รถเกิน 10 ที่นั่ง
                   </div>
                 </button>
               </div>
@@ -817,13 +845,13 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
             ยกเลิก
           </button>
           <button
-            type="submit"
-            form="urgent-import-form"
+            type="button"
+            onClick={() => void handleConfirmImport()}
             disabled={importingBusy}
             className="btn btn-success px-4 fw-semibold text-xs sm:text-sm inline-flex items-center gap-1.5"
           >
             <CheckCircle2 className="w-4 h-4" />
-            {importingBusy ? 'กำลังนำเข้าบัญชี...' : 'ยืนยันนำเข้าบัญชี & อนุมัติ'}
+            {importingBusy ? 'กำลังนำเข้าบัญชี...' : 'ยืนยันนำเข้าบัญชีและอนุมัติ'}
           </button>
         </div>
       </div>

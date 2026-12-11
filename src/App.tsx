@@ -583,13 +583,13 @@ function MainApp() {
                 <div className="flex flex-col items-center justify-center gap-1 px-1">
                   <ScanLine className="w-4 h-4 text-teal-600 shrink-0" />
                   <span className="text-[11px] font-semibold text-slate-700 leading-tight">
-                    สแกนบิล &amp; 50 ทวิ
+                    สแกนบิลและ 50 ทวิ
                   </span>
                 </div>
                 <div className="flex flex-col items-center justify-center gap-1 px-1">
                   <BarChart3 className="w-4 h-4 text-violet-600 shrink-0" />
                   <span className="text-[11px] font-semibold text-slate-700 leading-tight">
-                    งบดุล &amp; LINE OA
+                    งบดุลและ LINE OA
                   </span>
                 </div>
               </div>

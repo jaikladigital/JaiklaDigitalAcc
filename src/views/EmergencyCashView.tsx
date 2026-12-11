@@ -290,11 +290,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       });
       if (infra.createdCount > 0) {
         toastSuccess(
-          'ตั้งค่าโปรเจกต์กลาง & หมวดหมู่บริษัทเรียบร้อย',
+          'ตั้งค่าโปรเจกต์กลางและหมวดหมู่บริษัทเรียบร้อย',
           `พร้อมบันทึกค่าใช้จ่ายขาย/เดินทางพบลูกค้า และกิจกรรมสำนักงาน (${infra.createdCount} รายการ)`
         );
       } else {
-        toastSuccess('โปรเจกต์กลาง & หมวดหมู่บริษัทพร้อมใช้งานครบถ้วนแล้ว');
+        toastSuccess('โปรเจกต์กลางและหมวดหมู่บริษัทพร้อมใช้งานครบถ้วนแล้ว');
       }
       if (selectInModal) {
         const targetProjId =
@@ -786,7 +786,12 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
   };
 
   const openImportUrgentModal = (req: UrgentExpenseRequest) => {
-    setImportingRequest(req);
+    const latest = urgentRequests.find((r) => r.id === req.id) || req;
+    if (latest.status === 'imported') {
+      toastSuccess(`รายการ ${latest.voucherNo} ถูกนำเข้าบัญชีเรียบร้อยแล้ว`);
+      return;
+    }
+    setImportingRequest(latest);
   };
 
   const handleRejectUrgentRequest = async (req: UrgentExpenseRequest) => {
@@ -1082,7 +1087,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                         onClick={() => openImportUrgentModal(req)}
                         className="btn btn-sm btn-success fw-semibold flex-1 whitespace-nowrap"
                       >
-                        นำเข้าบัญชี &amp; อนุมัติ
+                        นำเข้าบัญชีและอนุมัติ
                       </button>
                       <button
                         type="button"
@@ -1134,7 +1139,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
               <thead className="table-light">
                 <tr>
                   <th>รหัสอ้างอิง / วันที่</th>
-                  <th>ผู้ส่งเรื่อง &amp; ช่องทางติดต่อกลับ</th>
+                  <th>ผู้ส่งเรื่องและช่องทางติดต่อกลับ</th>
                   <th>งาน / รายละเอียด</th>
                   <th className="text-end font-mono-num">ยอดสุทธิ</th>
                   <th className="text-center">หลักฐาน</th>
@@ -1240,7 +1245,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                             onClick={() => openImportUrgentModal(req)}
                             className="btn btn-sm btn-success fw-semibold whitespace-nowrap"
                           >
-                            นำเข้าบัญชี &amp; อนุมัติ
+                            นำเข้าบัญชีและอนุมัติ
                           </button>
                           <button
                             type="button"
@@ -2055,7 +2060,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
 
                 {/* Expense Category Selector */}
                 <div className="col-12">
-                  <label className="form-label">หมวดหมู่ค่าใช้จ่าย (สำหรับลงบัญชี &amp; งบกำไรขาดทุน)</label>
+                  <label className="form-label">หมวดหมู่ค่าใช้จ่าย (สำหรับลงบัญชีและงบกำไรขาดทุน)</label>
                   <select
                     className="form-select"
                     value={form.categoryId}

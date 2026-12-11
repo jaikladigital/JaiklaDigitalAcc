@@ -1526,7 +1526,7 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
               className="figma-btn px-6 py-2.5 rounded-xl bg-teal-700 text-white text-sm font-semibold hover:bg-teal-800 inline-flex items-center gap-2"
             >
               <FileText className="w-4 h-4" />
-              {submitting ? 'กำลังส่งข้อมูล & แจ้งเตือน LINE...' : `ส่งคำขอเบิกและแจ้งเตือน LINE ${oaId}`}
+              {submitting ? 'กำลังส่งข้อมูลและแจ้งเตือน LINE...' : `ส่งคำขอเบิกและแจ้งเตือน LINE ${oaId}`}
             </button>
           </div>
         </form>

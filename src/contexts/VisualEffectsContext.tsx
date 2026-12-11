@@ -131,7 +131,7 @@ export const VisualEffectsToggle: React.FC<VisualEffectsToggleProps> = ({
             }`}
           />
         )}
-        <span>{compact ? 'ลวดลายกราฟิก' : 'ลวดลายกราฟิก & กิมมิก'}</span>
+        <span>{compact ? 'ลวดลายกราฟิก' : 'ลวดลายกราฟิกและกิมมิก'}</span>
       </span>
 
       {/* Switch Track + Thumb */}

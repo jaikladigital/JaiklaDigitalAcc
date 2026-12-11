@@ -22,7 +22,7 @@ import {
   X,
   ZoomIn,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType, uploadAssetFile } from '../firebase';
+import { db, uploadAssetFile } from '../firebase';
 import {
   clampString,
   EmergencyPayerType,
@@ -422,13 +422,16 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
 
       toastSuccess(`อัปเดตข้อมูลคำขอ ${request.voucherNo} เรียบร้อย`);
       if (andProceedImport && onSavedAndProceedImport) {
+        onClose();
         onSavedAndProceedImport(updatedRequest);
-      } else if (onSaved) {
-        onSaved(updatedRequest);
+      } else {
+        if (onSaved) onSaved(updatedRequest);
+        onClose();
       }
-      onClose();
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `urgent_requests/${request.id}`);
+      console.error('Failed to update urgent request:', error);
+      const errMsg = error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง';
+      toastError('บันทึกข้อมูลคำขอไม่สำเร็จ', errMsg);
     } finally {
       setSaving(false);
     }
@@ -450,7 +453,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
               <h3 className="text-sm sm:text-base font-bold text-slate-900 m-0 thai-heading">
-                ตรวจสอบ &amp; แก้ไขข้อมูลคำขอเบิกด่วน
+                ตรวจสอบและแก้ไขข้อมูลคำขอเบิกด่วน
               </h3>
               <span className="font-mono-num text-xs font-bold px-2 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200">
                 {request.voucherNo}
@@ -1179,7 +1182,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                 className="btn btn-success px-3.5 sm:px-4 fw-semibold text-xs sm:text-sm inline-flex items-center gap-1.5"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>บันทึก &amp; นำเข้าบัญชี</span>
+                <span>บันทึกและนำเข้าบัญชี</span>
                 <ArrowRightCircle className="w-4 h-4" />
               </button>
             )}

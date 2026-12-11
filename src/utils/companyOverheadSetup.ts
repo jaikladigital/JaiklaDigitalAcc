@@ -206,16 +206,17 @@ export async function ensureCompanyOverheadInfrastructure(params: {
   let customerName = customer?.companyName || '';
 
   if (!customerId) {
-    const baseName = company.companyNameTh || DEFAULT_COMPANY_PROFILE.companyNameTh;
+    const baseName =
+      (company.companyNameTh || '').trim() || DEFAULT_COMPANY_PROFILE.companyNameTh;
+    const baseTaxId = (company.taxId || '').trim() || DEFAULT_COMPANY_PROFILE.taxId;
+    const baseBranch = (company.branch || '').trim() || 'สำนักงานใหญ่';
+    const baseAddress = (company.address || '').trim() || DEFAULT_COMPANY_PROFILE.address;
     customerName = clampString(`${baseName} (ภายในองค์กร / ค่าใช้จ่ายทั่วไป)`, FIELD_LIMITS.companyName);
     const refCust = await addDoc(collection(db, 'customers'), {
       companyName: customerName,
-      taxId: clampString(company.taxId || DEFAULT_COMPANY_PROFILE.taxId, FIELD_LIMITS.taxId),
-      branch: clampString(company.branch || 'สำนักงานใหญ่', 100),
-      address: clampString(
-        company.address || DEFAULT_COMPANY_PROFILE.address,
-        FIELD_LIMITS.address
-      ),
+      taxId: clampString(baseTaxId, FIELD_LIMITS.taxId),
+      branch: clampString(baseBranch, 100),
+      address: clampString(baseAddress, FIELD_LIMITS.address),
       contactName: clampString(company.directorName || '', FIELD_LIMITS.contactName),
       phone: clampString(company.phone || '', FIELD_LIMITS.phone),
       email: clampString(company.email || '', FIELD_LIMITS.email),

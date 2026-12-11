@@ -256,11 +256,11 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       });
       if (infra.createdCount > 0) {
         toastSuccess(
-          'ตั้งค่าโปรเจกต์กลาง & หมวดหมู่บริษัทเรียบร้อย',
+          'ตั้งค่าโปรเจกต์กลางและหมวดหมู่บริษัทเรียบร้อย',
           `พร้อมบันทึกค่าใช้จ่ายขาย/เดินทางพบลูกค้า และกิจกรรมสำนักงาน (${infra.createdCount} รายการ)`
         );
       } else {
-        toastSuccess('โปรเจกต์กลาง & หมวดหมู่บริษัทพร้อมใช้งานครบถ้วนแล้ว');
+        toastSuccess('โปรเจกต์กลางและหมวดหมู่บริษัทพร้อมใช้งานครบถ้วนแล้ว');
       }
       if (selectInModal) {
         const targetProjId =
@@ -795,7 +795,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
           }`}
         >
           <ShieldCheck className="w-4 h-4 shrink-0" />
-          ตรวจเช็ก VAT ซื้อ &amp; ภ.พ.30
+          ตรวจเช็ก VAT ซื้อและ ภ.พ.30
         </button>
         <button
           type="button"
@@ -2166,7 +2166,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                 </div>
 
                 <div className="col-12">
-                  <label className="form-label">หมวดหมู่ค่าใช้จ่าย (สำหรับลงบัญชี &amp; งบกำไรขาดทุน)</label>
+                  <label className="form-label">หมวดหมู่ค่าใช้จ่าย (สำหรับลงบัญชีและงบกำไรขาดทุน)</label>
                   <select
                     className="form-select"
                     value={form.categoryId}
