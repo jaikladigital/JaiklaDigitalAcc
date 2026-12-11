@@ -38,9 +38,9 @@ export class ErrorBoundary extends React.Component<
               <AlertTriangle className="w-6 h-6 shrink-0" />
               <h2 className="text-lg font-bold m-0">ระบบตรวจพบข้อผิดพลาด</h2>
             </div>
-            <p className="text-sm text-slate-600 mb-4">
+            <p className="text-sm text-slate-600 mb-4 leading-relaxed">
               {parsedDetail?.error
-                ? `การเชื่อมต่อฐานข้อมูลถูกปฏิเสธ (${parsedDetail.operationType || 'operation'} · ${parsedDetail.path || '-'}): ${parsedDetail.error}`
+                ? 'ระบบไม่สามารถเชื่อมต่อหรือบันทึกข้อมูลชุดนี้ได้ เนื่องจากสิทธิ์การใช้งานหรือข้อมูลบางส่วนไม่ตรงเงื่อนไข กรุณาตรวจสอบว่าเข้าสู่ระบบด้วยบัญชีที่ได้รับอนุญาตแล้ว หรือกดโหลดหน้าใหม่'
                 : this.state.errorMessage}
             </p>
             <button

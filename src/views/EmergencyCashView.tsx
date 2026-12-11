@@ -4,6 +4,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -38,7 +39,6 @@ import {
 import {
   auth,
   db,
-  handleFirestoreError,
   logFirestoreError,
   OperationType,
   uploadAssetFile,
@@ -96,6 +96,7 @@ import { ModalPortal } from '../components/ModalPortal';
 import { ThaiText } from '../components/ThaiText';
 import { UrgentRequestEditModal } from '../components/UrgentRequestEditModal';
 import { UrgentRequestImportModal } from '../components/UrgentRequestImportModal';
+import { UrgentReconciliationPanel } from '../components/UrgentReconciliationPanel';
 import {
   checkOverheadReadiness,
   detectNonDeductibleVatRisk,
@@ -103,9 +104,14 @@ import {
   suggestCategoryForExpenseText,
 } from '../utils/companyOverheadSetup';
 import {
+  formatFriendlyAccountingError,
+  validateExpensePayloadForRules,
+} from '../utils/thaiErrorMessages';
+import {
   buildSanitizedUrgentRequestDoc,
   findMatchedExpenseForUrgentRequest,
   getEffectiveUrgentRequestStatus,
+  hasBrokenExpenseLink,
 } from '../utils/urgentReconciliation';
 
 interface EmergencyCashViewProps {
@@ -147,6 +153,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
   company,
   teamUids,
   urgentRequests = [],
+  isEmailAdmin = false,
 }) => {
   const oaId = (company.lineOaId || '@421khbew').trim() || '@421khbew';
 
@@ -321,10 +328,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       return infra;
     } catch (error) {
       logFirestoreError(error, OperationType.CREATE, 'projects');
-      toastError(
-        'ไม่สามารถตั้งค่าโปรเจกต์กลางอัตโนมัติได้',
-        error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง'
-      );
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: 'ตั้งค่าโปรเจกต์กลางของบริษัท',
+        targetCollection: 'projects',
+      });
+      toastError(friendly.title, friendly.message);
       return null;
     } finally {
       setSettingUpOverhead(false);
@@ -464,7 +472,12 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       }));
       setShowModal(true);
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'projects');
+      logFirestoreError(error, OperationType.CREATE, 'projects');
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: 'สร้างโปรเจกต์ใหม่',
+        targetCollection: 'projects',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 
@@ -647,9 +660,27 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
     }
 
     setSaving(true);
-    const activeTeam = Array.from(new Set([uid, ...teamUids])).slice(0, FIELD_LIMITS.maxTeamUids);
+    const sanitizedTeamUids = teamUids.filter(
+      (id): id is string => typeof id === 'string' && id.trim().length > 0
+    );
+    const activeTeam = Array.from(new Set([uid, ...sanitizedTeamUids])).slice(
+      0,
+      FIELD_LIMITS.maxTeamUids
+    );
+
+    let projectExistsInDb: boolean | undefined = undefined;
 
     try {
+      const projSnap = await getDoc(doc(db, 'projects', proj.id));
+      projectExistsInDb = projSnap.exists();
+      if (!projectExistsInDb) {
+        toastError(
+          'ไม่พบโปรเจกต์ปลายทางในฐานข้อมูล',
+          'โปรเจกต์ที่เลือกอาจยังไม่ได้บันทึกลงฐานข้อมูลหรือถูกลบไปแล้ว กรุณาเลือกโปรเจกต์อื่นหรือกดตั้งค่าโปรเจกต์กลางใหม่'
+        );
+        return;
+      }
+
       const voucherNo =
         editingExpense?.emergencyVoucherNo ||
         generateEmergencyVoucherNumber(expenses, form.paymentDate);
@@ -673,14 +704,14 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       const payloadData = {
         projectId: proj.id,
         eventName: clampString(proj.eventName, FIELD_LIMITS.eventName),
-        supplierId: form.supplierId,
+        supplierId: clampString(form.supplierId, 120),
         supplierName: vendorName,
         supplierTaxId: clampString(form.supplierTaxId, FIELD_LIMITS.taxId),
         supplierAddress: '',
         payeeEntityType: form.payeeEntityType,
         whtFormType: resolvedFormType,
         whtIncomeCode: clampString(form.whtIncomeCode, 60),
-        categoryId: form.categoryId,
+        categoryId: clampString(form.categoryId, 120),
         categoryName: clampString(form.categoryName || 'ค่าใช้จ่ายเงินสดฉุกเฉิน', 150),
         description: finalDescription,
         amount: effectiveExpenseAmount,
@@ -694,30 +725,44 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         netPaid: computedNetPaid,
         paymentDate: form.paymentDate,
         monthYear: getMonthYearFromDate(form.paymentDate),
-        receiptUrl: clampString(form.receiptUrl, 59500),
-        extraPhotoUrl: clampString(form.extraPhotoUrl, 59500),
-        scanFileUrl: form.scanFileUrl || '',
+        receiptUrl: clampString(form.receiptUrl, 58000),
+        extraPhotoUrl: clampString(form.extraPhotoUrl, 58000),
+        scanFileUrl: clampString(form.scanFileUrl || '', 2000),
         scanFileName: clampString(form.scanFileName, 240),
         scanFileType: clampString(form.scanFileType, 90),
         scanPageCount: Number(form.scanPageCount) || 0,
         scanFileSizeBytes: Number(form.scanFileSizeBytes) || 0,
         wht50TawiNo: editingExpense?.wht50TawiNo || '',
         wht50TawiIssued: editingExpense?.wht50TawiIssued || false,
-        incomeType50Tawi:
+        incomeType50Tawi: clampString(
           WHT_INCOME_CATALOG.find((c) => c.code === form.whtIncomeCode)?.labelTh ||
-          'ค่าใช้จ่ายเงินสดฉุกเฉิน / สำรองจ่าย',
+            'ค่าใช้จ่ายเงินสดฉุกเฉิน / สำรองจ่าย',
+          200
+        ),
         isEmergencyCash: true,
-        emergencyVoucherNo: voucherNo,
+        emergencyVoucherNo: clampString(voucherNo, 60),
         payerType: form.payerType,
         payerName,
         payerPhone: clampString(form.payerPhone, FIELD_LIMITS.phone),
         urgencyReason: clampString(form.urgencyReason, 500),
         emergencyStatus: form.emergencyStatus,
-        lineNotifiedAt: editingExpense?.lineNotifiedAt || '',
-        lineNotifyChannel: editingExpense?.lineNotifyChannel || '',
+        lineNotifiedAt: clampString(editingExpense?.lineNotifiedAt || '', 50),
+        lineNotifyChannel: clampString(editingExpense?.lineNotifyChannel || '', 50),
         teamUids: activeTeam,
         updatedAt: serverTimestamp(),
       };
+
+      const ruleCheck = validateExpensePayloadForRules({
+        ...payloadData,
+        createdBy: editingExpense ? editingExpense.createdBy : uid,
+      });
+      if (!ruleCheck.ok) {
+        toastError(
+          'ข้อมูลยังไม่ครบถ้วนตามเงื่อนไขบัญชี',
+          ruleCheck.reason || 'กรุณาตรวจสอบข้อมูลและลองใหม่อีกครั้ง'
+        );
+        return;
+      }
 
       let savedExpense: Expense;
 
@@ -750,11 +795,17 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         });
       }
     } catch (error) {
-      handleFirestoreError(
+      logFirestoreError(
         error,
         editingExpense ? OperationType.UPDATE : OperationType.CREATE,
         editingExpense ? `expenses/${editingExpense.id}` : 'expenses'
       );
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: editingExpense ? 'บันทึกการแก้ไขใบเบิกเงินสด' : 'บันทึกใบเบิกเงินสดฉุกเฉิน',
+        targetCollection: 'expenses',
+        projectExistsInDb,
+      });
+      toastError(friendly.title, friendly.message);
     } finally {
       setSaving(false);
     }
@@ -769,10 +820,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       toastSuccess(`อัปเดตสถานะ ${exp.emergencyVoucherNo || ''} เป็น "${STATUS_META[nextStatus].label}"`);
     } catch (error) {
       logFirestoreError(error, OperationType.UPDATE, `expenses/${exp.id}`);
-      toastError(
-        'อัปเดตสถานะไม่สำเร็จ',
-        error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง'
-      );
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: 'อัปเดตสถานะการเบิกจ่าย',
+        targetCollection: 'expenses',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 
@@ -784,10 +836,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       toastSuccess('ลบรายการเงินสดฉุกเฉินแล้ว');
     } catch (error) {
       logFirestoreError(error, OperationType.DELETE, `expenses/${exp.id}`);
-      toastError(
-        'ลบรายการไม่สำเร็จ',
-        error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง'
-      );
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: 'ลบรายการเงินสดฉุกเฉิน',
+        targetCollection: 'expenses',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 
@@ -856,10 +909,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       toastSuccess(`ปิดคำขอ ${req.voucherNo} เรียบร้อย`);
     } catch (error) {
       logFirestoreError(error, OperationType.UPDATE, `urgent_requests/${req.id}`);
-      toastError(
-        `ไม่สามารถปฏิเสธคำขอ ${req.voucherNo} ได้`,
-        error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง'
-      );
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: `ปฏิเสธคำขอ ${req.voucherNo}`,
+        targetCollection: 'urgent_requests',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 
@@ -871,10 +925,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       toastSuccess(`ลบคำขอเบิกด่วน ${req.voucherNo} แล้ว`);
     } catch (error) {
       logFirestoreError(error, OperationType.DELETE, `urgent_requests/${req.id}`);
-      toastError(
-        `ไม่สามารถลบคำขอ ${req.voucherNo} ได้`,
-        error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง'
-      );
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: `ลบคำขอ ${req.voucherNo}`,
+        targetCollection: 'urgent_requests',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 
@@ -1021,6 +1076,18 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         </div>
       </div>
 
+      {/* Two-Way Data Consistency Audit (Urgent Requests <-> Accounting Expenses) */}
+      {(isEmailAdmin || urgentRequests.length > 0 || emergencyExpenses.length > 0) && (
+        <UrgentReconciliationPanel
+          urgentRequests={urgentRequests}
+          expenses={expenses}
+          onImportMissingRequest={(req) => openImportUrgentModal(req)}
+          onEditUrgentRequest={(req) => setEditingUrgentRequest(req)}
+          onEditExpense={(exp) => openEditModal(exp)}
+          onDeleteDuplicateExpense={(exp) => void handleDelete(exp)}
+        />
+      )}
+
       {/* Public No-Login Urgent Submissions Inbox (Admin only) */}
       {urgentRequests.length > 0 && (
         <div className="figma-card p-4 sm:p-5 space-y-3 border border-amber-300 bg-amber-50/30">
@@ -1064,6 +1131,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
             {urgentRequests.map((req) => {
               const effectiveStatus = getEffectiveUrgentRequestStatus(req, expenses);
               const matchedExpense = findMatchedExpenseForUrgentRequest(req, expenses);
+              const isBrokenLink =
+                expenses.length > 0 && hasBrokenExpenseLink(req, expenses);
               return (
               <div key={req.id} className="bg-white border border-amber-200 rounded-xl p-3.5 space-y-2.5 text-xs">
                 <div className="flex items-start justify-between gap-2">
@@ -1129,6 +1198,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                       แก้ไขโดยบัญชี: {req.reviewNotes}
                     </div>
                   )}
+                  {isBrokenLink && (
+                    <div className="text-[11px] text-rose-800 bg-rose-50 border border-rose-200 rounded px-2 py-0.5 mt-1 thai-prose font-semibold">
+                      สถานะเดิมค้างว่านำเข้าแล้ว แต่ไม่พบข้อมูลในบัญชีรายจ่าย (แนะนำนำเข้าใหม่)
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">
@@ -1157,7 +1231,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                         onClick={() => openImportUrgentModal(req)}
                         className="btn btn-sm btn-success fw-semibold flex-1 whitespace-nowrap"
                       >
-                        นำเข้าบัญชีและอนุมัติ
+                        {isBrokenLink ? 'นำเข้าบัญชีใหม่และอนุมัติ' : 'นำเข้าบัญชีและอนุมัติ'}
                       </button>
                       <button
                         type="button"
@@ -1226,6 +1300,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                 {urgentRequests.map((req) => {
                   const effectiveStatus = getEffectiveUrgentRequestStatus(req, expenses);
                   const matchedExpense = findMatchedExpenseForUrgentRequest(req, expenses);
+                  const isBrokenLink =
+                    expenses.length > 0 && hasBrokenExpenseLink(req, expenses);
                   return (
                   <tr key={req.id}>
                     <td>
@@ -1289,6 +1365,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                           แก้ไขโดยบัญชี: {req.reviewNotes}
                         </div>
                       )}
+                      {isBrokenLink && (
+                        <div className="inline-block text-[11px] text-rose-800 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5 mt-0.5 font-semibold">
+                          ไม่พบข้อมูลในรายจ่ายบัญชี (แนะนำนำเข้าใหม่)
+                        </div>
+                      )}
                     </td>
                     <td className="text-end font-mono-num font-bold text-slate-900">
                       ฿{formatTHB(req.netPaid)}
@@ -1324,7 +1405,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                             onClick={() => openImportUrgentModal(req)}
                             className="btn btn-sm btn-success fw-semibold whitespace-nowrap"
                           >
-                            นำเข้าบัญชีและอนุมัติ
+                            {isBrokenLink ? 'นำเข้าบัญชีใหม่' : 'นำเข้าบัญชีและอนุมัติ'}
                           </button>
                           <button
                             type="button"

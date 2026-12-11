@@ -4,6 +4,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   serverTimestamp,
   updateDoc,
 } from 'firebase/firestore';
@@ -33,7 +34,7 @@ import {
 import {
   auth,
   db,
-  handleFirestoreError,
+  logFirestoreError,
   OperationType,
   uploadAssetFile,
 } from '../firebase';
@@ -67,6 +68,10 @@ import {
   toastSuccess,
 } from '../utils/swal';
 import { formatThaiLineBreaks } from '../utils/thaiText';
+import {
+  formatFriendlyAccountingError,
+  validateExpensePayloadForRules,
+} from '../utils/thaiErrorMessages';
 import { Wht50TawiModal } from '../components/Wht50TawiModal';
 import { EmergencyCashVoucherModal } from '../components/EmergencyCashVoucherModal';
 import {
@@ -279,7 +284,12 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       }
       return infra;
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'projects');
+      logFirestoreError(error, OperationType.CREATE, 'projects');
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: 'ตั้งค่าโปรเจกต์กลางของบริษัท',
+        targetCollection: 'projects',
+      });
+      toastError(friendly.title, friendly.message);
       return null;
     } finally {
       setSettingUpOverhead(false);
@@ -407,7 +417,12 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       setForm((prev) => ({ ...prev, projectId: refDoc.id }));
       setShowModal(true);
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, 'projects');
+      logFirestoreError(error, OperationType.CREATE, 'projects');
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: 'สร้างโปรเจกต์ใหม่',
+        targetCollection: 'projects',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 
@@ -598,7 +613,13 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       return;
     }
 
-    const activeTeam = Array.from(new Set([uid, ...teamUids])).slice(0, FIELD_LIMITS.maxTeamUids);
+    const sanitizedTeamUids = teamUids.filter(
+      (id): id is string => typeof id === 'string' && id.trim().length > 0
+    );
+    const activeTeam = Array.from(new Set([uid, ...sanitizedTeamUids])).slice(
+      0,
+      FIELD_LIMITS.maxTeamUids
+    );
 
     const resolvedFormType: WhtFormType =
       computedWht > 0
@@ -619,14 +640,14 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     const payload = {
       projectId: proj.id,
       eventName: clampString(proj.eventName, FIELD_LIMITS.eventName),
-      supplierId: form.supplierId,
+      supplierId: clampString(form.supplierId, 120),
       supplierName,
       supplierTaxId: clampString(form.supplierTaxId, FIELD_LIMITS.taxId),
       supplierAddress: clampString(form.supplierAddress, FIELD_LIMITS.address),
       payeeEntityType: form.payeeEntityType,
       whtFormType: resolvedFormType,
       whtIncomeCode: clampString(form.whtIncomeCode, 60),
-      categoryId: form.categoryId,
+      categoryId: clampString(form.categoryId, 120),
       categoryName: clampString(form.categoryName, 150),
       description: finalDescription,
       amount: effectiveExpenseAmount,
@@ -640,9 +661,9 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       netPaid: computedNetPaid,
       paymentDate: form.paymentDate,
       monthYear: getMonthYearFromDate(form.paymentDate),
-      receiptUrl: clampString(form.receiptUrl, 59500),
-      extraPhotoUrl: clampString(form.extraPhotoUrl, 59500),
-      scanFileUrl: form.scanFileUrl || '',
+      receiptUrl: clampString(form.receiptUrl, 58000),
+      extraPhotoUrl: clampString(form.extraPhotoUrl, 58000),
+      scanFileUrl: clampString(form.scanFileUrl || '', 2000),
       scanFileName: clampString(form.scanFileName, 240),
       scanFileType: clampString(form.scanFileType, 90),
       scanPageCount: Number(form.scanPageCount) || 0,
@@ -654,7 +675,31 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       updatedAt: serverTimestamp(),
     };
 
+    const ruleCheck = validateExpensePayloadForRules({
+      ...payload,
+      createdBy: editingExpense ? editingExpense.createdBy : uid,
+    });
+    if (!ruleCheck.ok) {
+      toastError(
+        'ข้อมูลยังไม่ครบถ้วนตามเงื่อนไขบัญชี',
+        ruleCheck.reason || 'กรุณาตรวจสอบข้อมูลและลองใหม่อีกครั้ง'
+      );
+      return;
+    }
+
+    let projectExistsInDb: boolean | undefined = undefined;
+
     try {
+      const projSnap = await getDoc(doc(db, 'projects', proj.id));
+      projectExistsInDb = projSnap.exists();
+      if (!projectExistsInDb) {
+        toastError(
+          'ไม่พบโปรเจกต์ปลายทางในฐานข้อมูล',
+          'โปรเจกต์ที่เลือกอาจยังไม่ได้บันทึกลงฐานข้อมูลหรือถูกลบไปแล้ว กรุณาเลือกโปรเจกต์อื่นหรือกดตั้งค่าโปรเจกต์กลางใหม่'
+        );
+        return;
+      }
+
       if (editingExpense) {
         await updateDoc(doc(db, 'expenses', editingExpense.id), payload);
         toastSuccess('อัปเดตรายการรายจ่ายและยอด VAT เรียบร้อย');
@@ -669,11 +714,17 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       setEditingExpense(null);
       setShowModal(false);
     } catch (error) {
-      handleFirestoreError(
+      logFirestoreError(
         error,
         editingExpense ? OperationType.UPDATE : OperationType.CREATE,
         editingExpense ? `expenses/${editingExpense.id}` : 'expenses'
       );
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: editingExpense ? 'บันทึกการแก้ไขรายจ่าย' : 'บันทึกรายจ่าย',
+        targetCollection: 'expenses',
+        projectExistsInDb,
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 
@@ -688,7 +739,12 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         });
         setSelected50TawiExpense({ ...exp, wht50TawiNo: newNo, wht50TawiIssued: true });
       } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `expenses/${exp.id}`);
+        logFirestoreError(error, OperationType.UPDATE, `expenses/${exp.id}`);
+        const friendly = formatFriendlyAccountingError(error, {
+          actionLabel: 'ออกเลขที่หนังสือรับรอง 50 ทวิ',
+          targetCollection: 'expenses',
+        });
+        toastError(friendly.title, friendly.message);
       }
     } else {
       setSelected50TawiExpense(exp);
@@ -702,7 +758,12 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       await deleteDoc(doc(db, 'expenses', exp.id));
       toastSuccess('ลบรายการรายจ่ายแล้ว');
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `expenses/${exp.id}`);
+      logFirestoreError(error, OperationType.DELETE, `expenses/${exp.id}`);
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: 'ลบรายการรายจ่าย',
+        targetCollection: 'expenses',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 

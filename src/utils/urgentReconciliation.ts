@@ -31,18 +31,40 @@ export function findMatchedExpenseForUrgentRequest(
   );
 }
 
+/**
+ * Checks whether an urgent request appears to have a broken link
+ * (e.g., marked as imported in `urgent_requests`, yet missing from `expenses`).
+ */
+export function hasBrokenExpenseLink(
+  req: UrgentExpenseRequest,
+  expenses: Expense[]
+): boolean {
+  if (req.status === 'rejected') return false;
+  const matched = findMatchedExpenseForUrgentRequest(req, expenses);
+  if (matched) return false;
+  return req.status === 'imported' || Boolean((req.importedExpenseId || '').trim());
+}
+
+/**
+ * Resolves the true effective status by cross-checking `expenses` in the database:
+ * - Only reports `'imported'` when a real expense exists in `expenses` (prevents false
+ *   "already imported" labels if the expense document was deleted or never created).
+ * - If `expenses` hasn't loaded any rows yet and `req.status === 'imported'`, preserves `'imported'`.
+ */
 export function getEffectiveUrgentRequestStatus(
   req: UrgentExpenseRequest,
   expenses: Expense[]
 ): UrgentRequestStatus {
   if (req.status === 'rejected') return 'rejected';
+  const matched = findMatchedExpenseForUrgentRequest(req, expenses);
+  if (matched) return 'imported';
+
+  // If expenses has records loaded and no match exists, do NOT mask a missing/broken import
+  if (expenses.length > 0 && hasBrokenExpenseLink(req, expenses)) {
+    return 'pending_review';
+  }
+
   if (req.status === 'imported') return 'imported';
-  if (req.importedExpenseId && req.importedExpenseId.trim().length > 0) {
-    return 'imported';
-  }
-  if (findMatchedExpenseForUrgentRequest(req, expenses)) {
-    return 'imported';
-  }
   return req.status || 'pending_review';
 }
 
@@ -51,6 +73,159 @@ export function isUrgentRequestImported(
   expenses: Expense[]
 ): boolean {
   return getEffectiveUrgentRequestStatus(req, expenses) === 'imported';
+}
+
+export interface DuplicateVoucherGroup {
+  voucherNo: string;
+  expenses: Expense[];
+}
+
+export interface ExpenseMathMismatchItem {
+  expense: Expense;
+  expectedNetPaid: number;
+  recordedNetPaid: number;
+  diffAmount: number;
+}
+
+export interface TwoWayReconciliationAudit {
+  totalUrgentRequests: number;
+  totalExpenses: number;
+  totalEmergencyExpenses: number;
+  /** Urgent requests cleanly saved in `expenses` AND status is `'imported'` */
+  matchedSynced: Array<{ request: UrgentExpenseRequest; expense: Expense }>;
+  /** Urgent requests already present in `expenses`, but `urgent_requests.status` is still stale */
+  matchedNeedsStatusSync: Array<{ request: UrgentExpenseRequest; expense: Expense }>;
+  /** Urgent requests (`status !== 'rejected'`) missing in `expenses` */
+  missingInExpenses: Array<{
+    request: UrgentExpenseRequest;
+    isBrokenImportFlag: boolean;
+  }>;
+  /** Rejected requests */
+  rejectedRequests: UrgentExpenseRequest[];
+  /** Same `emergencyVoucherNo` appearing more than once in `expenses` */
+  duplicateVoucherGroups: DuplicateVoucherGroup[];
+  /** Emergency/urgent expenses whose `amount + vatAmount - whtAmount` differs from `netPaid` */
+  amountMismatchExpenses: ExpenseMathMismatchItem[];
+  /** Emergency expenses in `expenses` created directly without an `urgent_requests` origin */
+  directEmergencyExpenses: Expense[];
+  /** True if any mismatch, duplicate, stale status, or missing record exists */
+  hasAttentionItems: boolean;
+}
+
+/**
+ * Performs a complete two-way consistency audit between:
+ *  - Side A: `urgent_requests` (public/LINE urgent requests inbox)
+ *  - Side B: `expenses` (official accounting ledger)
+ */
+export function auditUrgentAndExpenseConsistency(
+  urgentRequests: UrgentExpenseRequest[],
+  expenses: Expense[]
+): TwoWayReconciliationAudit {
+  const matchedSynced: Array<{ request: UrgentExpenseRequest; expense: Expense }> = [];
+  const matchedNeedsStatusSync: Array<{ request: UrgentExpenseRequest; expense: Expense }> = [];
+  const missingInExpenses: Array<{
+    request: UrgentExpenseRequest;
+    isBrokenImportFlag: boolean;
+  }> = [];
+  const rejectedRequests: UrgentExpenseRequest[] = [];
+
+  const matchedExpenseIds = new Set<string>();
+  const urgentVoucherKeys = new Set<string>();
+
+  for (const req of urgentRequests) {
+    const vKey = normalizeUrgentVoucherKey(req.voucherNo);
+    if (vKey) urgentVoucherKeys.add(vKey);
+
+    if (req.status === 'rejected') {
+      rejectedRequests.push(req);
+      continue;
+    }
+
+    const matched = findMatchedExpenseForUrgentRequest(req, expenses);
+    if (matched) {
+      matchedExpenseIds.add(matched.id);
+      if (req.status === 'imported' && req.importedExpenseId === matched.id) {
+        matchedSynced.push({ request: req, expense: matched });
+      } else if (req.status === 'imported' && !req.importedExpenseId) {
+        matchedNeedsStatusSync.push({ request: req, expense: matched });
+      } else if (req.status !== 'imported') {
+        matchedNeedsStatusSync.push({ request: req, expense: matched });
+      } else {
+        matchedSynced.push({ request: req, expense: matched });
+      }
+    } else {
+      missingInExpenses.push({
+        request: req,
+        isBrokenImportFlag: hasBrokenExpenseLink(req, expenses),
+      });
+    }
+  }
+
+  // Side B analysis: detect duplicate emergencyVoucherNo entries in `expenses`
+  const byVoucherMap = new Map<string, Expense[]>();
+  const emergencyExpenses = expenses.filter((e) => e.isEmergencyCash);
+  const directEmergencyExpenses: Expense[] = [];
+  const amountMismatchExpenses: ExpenseMathMismatchItem[] = [];
+
+  for (const exp of expenses) {
+    const vKey = normalizeUrgentVoucherKey(exp.emergencyVoucherNo);
+    if (vKey) {
+      const list = byVoucherMap.get(vKey) || [];
+      list.push(exp);
+      byVoucherMap.set(vKey, list);
+    }
+
+    if (exp.isEmergencyCash && !matchedExpenseIds.has(exp.id)) {
+      if (!vKey || !urgentVoucherKeys.has(vKey)) {
+        directEmergencyExpenses.push(exp);
+      }
+    }
+
+    const baseAmt = Number(exp.amount) || 0;
+    const vatAmt = Number(exp.vatAmount) || 0;
+    const whtAmt = Number(exp.whtAmount) || 0;
+    const recordedNet = Number(exp.netPaid) || 0;
+    const expectedNet = Number((baseAmt + vatAmt - whtAmt).toFixed(2));
+    const diffAmount = Number(Math.abs(expectedNet - recordedNet).toFixed(2));
+    if (diffAmount > 0.05) {
+      amountMismatchExpenses.push({
+        expense: exp,
+        expectedNetPaid: expectedNet,
+        recordedNetPaid: recordedNet,
+        diffAmount,
+      });
+    }
+  }
+
+  const duplicateVoucherGroups: DuplicateVoucherGroup[] = [];
+  byVoucherMap.forEach((group, key) => {
+    if (group.length > 1) {
+      duplicateVoucherGroups.push({
+        voucherNo: group[0].emergencyVoucherNo || key,
+        expenses: group,
+      });
+    }
+  });
+
+  const hasAttentionItems =
+    matchedNeedsStatusSync.length > 0 ||
+    missingInExpenses.length > 0 ||
+    duplicateVoucherGroups.length > 0 ||
+    amountMismatchExpenses.length > 0;
+
+  return {
+    totalUrgentRequests: urgentRequests.length,
+    totalExpenses: expenses.length,
+    totalEmergencyExpenses: emergencyExpenses.length,
+    matchedSynced,
+    matchedNeedsStatusSync,
+    missingInExpenses,
+    rejectedRequests,
+    duplicateVoucherGroups,
+    amountMismatchExpenses,
+    directEmergencyExpenses,
+    hasAttentionItems,
+  };
 }
 
 /**
@@ -87,7 +262,7 @@ export function buildSanitizedUrgentRequestDoc(
         ? req.createdAt
         : serverTimestamp());
 
-  const payload: Record<string, unknown> = {
+  return {
     voucherNo: clampString(merged.voucherNo, 60) || 'URG-LEGACY',
     payerType: merged.payerType === 'supplier' ? 'supplier' : 'employee',
     payerName: clampString(merged.payerName, FIELD_LIMITS.companyName) || 'ไม่ระบุผู้ส่ง',
@@ -127,6 +302,4 @@ export function buildSanitizedUrgentRequestDoc(
     createdAt: createdAtValue,
     updatedAt: overrideUpdatedAt,
   };
-
-  return payload;
 }

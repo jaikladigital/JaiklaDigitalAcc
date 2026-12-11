@@ -26,7 +26,6 @@ import {
 import {
   auth,
   db,
-  getFirebaseTargetInfo,
   logFirestoreError,
   OperationType,
 } from '../firebase';
@@ -55,8 +54,13 @@ import {
   suggestCategoryForExpenseText,
 } from '../utils/companyOverheadSetup';
 import {
+  formatFriendlyAccountingError,
+  validateExpensePayloadForRules,
+} from '../utils/thaiErrorMessages';
+import {
   buildSanitizedUrgentRequestDoc,
   findMatchedExpenseForUrgentRequest,
+  hasBrokenExpenseLink,
 } from '../utils/urgentReconciliation';
 import { toastError, toastSuccess } from '../utils/swal';
 import { ModalPortal } from './ModalPortal';
@@ -199,10 +203,12 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
   );
   const [dbMatchedExpense, setDbMatchedExpense] = useState<Expense | null>(null);
   const matchedExpense = inMemoryMatchedExpense || dbMatchedExpense || undefined;
+  const isBrokenLink = useMemo(
+    () => !dbMatchedExpense && expenses.length > 0 && hasBrokenExpenseLink(request, expenses),
+    [dbMatchedExpense, expenses, request]
+  );
   const alreadyImportedInDb =
-    request.status === 'imported' ||
-    Boolean(matchedExpense) ||
-    Boolean(request.importedExpenseId && request.importedExpenseId.trim().length > 0);
+    Boolean(matchedExpense) || (request.status === 'imported' && expenses.length === 0);
 
   useEffect(() => {
     if (inMemoryMatchedExpense) return;
@@ -397,12 +403,17 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
 
     setImportingBusy(true);
     const activeTeam = Array.from(
-      new Set([uid, ...teamUids].filter((id) => typeof id === 'string' && id.trim().length > 0))
+      new Set(
+        [uid, ...teamUids].filter(
+          (id) => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id.trim())
+        )
+      )
     ).slice(0, FIELD_LIMITS.maxTeamUids);
 
     let currentOpType: OperationType = OperationType.WRITE;
     let currentOpPath = `urgent_requests/${request.id}`;
     let createdExpenseId = '';
+    let verifiedProjectExists: boolean | undefined = undefined;
 
     try {
       // Final pre-write database cross-check to avoid duplicate expense entries
@@ -428,11 +439,10 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         }
       }
 
-      const linkedExpenseId = existingMatched?.id || (request.importedExpenseId || '').trim();
-      if (request.status === 'imported' || linkedExpenseId) {
+      if (existingMatched) {
         currentOpType = OperationType.UPDATE;
         currentOpPath = `urgent_requests/${request.id}`;
-        await updateUrgentRequestAsImported(linkedExpenseId);
+        await updateUrgentRequestAsImported(existingMatched.id);
         toastSuccess(
           `ปรับสถานะ ${request.voucherNo} เป็น "นำเข้าบัญชีแล้ว"`,
           'ตรวจพบรายการนี้ในระบบรายจ่ายเรียบร้อยแล้ว (ไม่สร้างข้อมูลซ้ำ)'
@@ -454,7 +464,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
 
       if (needsOverheadProject || needsPresetCategory) {
         currentOpType = OperationType.CREATE;
-        currentOpPath = 'customers/projects/service_categories';
+        currentOpPath = 'projects';
         const infra = await ensureCompanyOverheadInfrastructure({
           uid,
           teamUids: activeTeam,
@@ -488,8 +498,46 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       }
 
       if (!targetProjectId) {
-        toastError('ไม่พบโปรเจกต์ปลายทางสำหรับลงบัญชี กรุณาลองใหม่อีกครั้ง');
+        toastError(
+          'ไม่พบโปรเจกต์ปลายทางสำหรับลงบัญชี',
+          'กรุณาเลือกโปรเจกต์ใหม่ หรือกดเลือก "ค่าใช้จ่ายทั่วไปของบริษัท" แล้วลองอีกครั้ง'
+        );
         return;
+      }
+
+      // Verify the target project actually exists in Firestore before creating the expense
+      try {
+        const projSnap = await getDoc(doc(db, 'projects', targetProjectId));
+        verifiedProjectExists = projSnap.exists();
+        if (!verifiedProjectExists) {
+          if (costCenterMode === 'overhead') {
+            currentOpType = OperationType.CREATE;
+            currentOpPath = 'projects';
+            const rebuilt = await ensureCompanyOverheadInfrastructure({
+              uid,
+              teamUids: activeTeam,
+              company,
+              customers,
+              projects: projects.filter((p) => p.id !== targetProjectId),
+              categories: availableCategories,
+            });
+            availableCategories = rebuilt.createdCategories;
+            targetProjectId =
+              overheadKind === 'selling' ? rebuilt.sellingProjectId : rebuilt.adminProjectId;
+            targetEventName =
+              overheadKind === 'selling' ? rebuilt.sellingProjectName : rebuilt.adminProjectName;
+            const recheck = await getDoc(doc(db, 'projects', targetProjectId));
+            verifiedProjectExists = recheck.exists();
+          } else {
+            toastError(
+              'ไม่พบโปรเจกต์ที่เลือกอยู่ในฐานข้อมูล',
+              'โปรเจกต์นี้อาจถูกลบไปแล้ว กรุณาเลือกโปรเจกต์อื่นหรือสลับเป็นค่าใช้จ่ายทั่วไปของบริษัท'
+            );
+            return;
+          }
+        }
+      } catch {
+        // Proceed if pre-read check isn't conclusive; Firestore create rule will still enforce it
       }
 
       let resolvedCategoryId = '';
@@ -520,7 +568,8 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       const vatNoteTag = accountingPreview.foldVat ? ' [รวม VAT ต้องห้ามเป็นค่าใช้จ่าย]' : '';
       const finalDescription =
         clampString(`${prefixTag} ${cleanDesc}${vatNoteTag}`, FIELD_LIMITS.description) ||
-        clampString(cleanDesc, FIELD_LIMITS.description);
+        clampString(cleanDesc, FIELD_LIMITS.description) ||
+        'ค่าใช้จ่ายเบิกด่วน';
 
       const resolvedFormType: WhtFormType = accountingPreview.whtAmt > 0 ? 'PND53' : 'NONE';
       const rawPayDate = clampString(request.paymentDate, 30);
@@ -542,12 +591,8 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       const safePayerName = clampString(request.payerName, FIELD_LIMITS.companyName) || safeSupplierName;
       const safePayerType = request.payerType === 'supplier' ? 'supplier' : 'employee';
 
-      // Step 1: Create the expense record in accounting first (isolated so any error identifies the exact step)
       const expenseRef = doc(collection(db, 'expenses'));
-      currentOpType = OperationType.CREATE;
-      currentOpPath = `expenses/${expenseRef.id}`;
-
-      await setDoc(expenseRef, {
+      const expensePayload = {
         projectId: targetProjectId,
         eventName: safeEventName,
         supplierId: '',
@@ -589,7 +634,18 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         teamUids: activeTeam,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      });
+      };
+
+      const ruleCheck = validateExpensePayloadForRules(expensePayload);
+      if (!ruleCheck.ok) {
+        toastError('ข้อมูลยังไม่ครบถ้วนตามเงื่อนไขบัญชี', ruleCheck.reason);
+        return;
+      }
+
+      // Step 1: Create the expense record in accounting first
+      currentOpType = OperationType.CREATE;
+      currentOpPath = `expenses/${expenseRef.id}`;
+      await setDoc(expenseRef, expensePayload);
 
       createdExpenseId = expenseRef.id;
 
@@ -606,24 +662,20 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       onClose();
     } catch (error) {
       logFirestoreError(error, currentOpType, currentOpPath);
-      const rawMessage = error instanceof Error ? error.message : String(error);
-      const currentUserEmail = auth.currentUser?.email || '';
-      const isVerified = Boolean(auth.currentUser?.emailVerified);
-      const targetInfo = getFirebaseTargetInfo();
-
-      let friendlyReason = rawMessage || 'กรุณาตรวจสอบการเชื่อมต่อและลองใหม่อีกครั้ง';
-      if (rawMessage.includes('permission') || rawMessage.includes('PERMISSION_DENIED')) {
-        if (!isVerified) {
-          friendlyReason = `บัญชี ${currentUserEmail || uid} ยังไม่ได้ยืนยันอีเมลในระบบ กรุณาออกจากระบบและเข้าสู่ระบบด้วย Google ใหม่อีกครั้ง`;
-        } else if (currentUserEmail !== 'jaikladigital@gmail.com') {
-          friendlyReason = `บัญชีที่เข้าสู่ระบบคือ ${currentUserEmail || '-'} กรุณาเข้าสู่ระบบด้วยอีเมลผู้ดูแลระบบ (jaikladigital@gmail.com)`;
-        } else if (createdExpenseId) {
-          friendlyReason = `บันทึกรายจ่ายลงบัญชีแล้ว (${createdExpenseId}) แต่ขั้นตอนอัปเดตสถานะ ${currentOpPath} ถูกปฏิเสธ บนฐานข้อมูล ${targetInfo.projectId}/${targetInfo.databaseId}`;
-        } else {
-          friendlyReason = `ขั้นตอน ${currentOpPath} ถูกปฏิเสธ (${rawMessage}) [DB: ${targetInfo.projectId} / ${targetInfo.databaseId}] — หากใช้งานผ่านโดเมนภายนอก กรุณาตรวจสอบว่าได้ตั้งค่า VITE_FIREBASE_DATABASE_ID หรือเผยแพร่กฎ Firestore บนฐานข้อมูล ${targetInfo.databaseId} แล้ว`;
-        }
-      }
-      toastError('ไม่สามารถนำเข้าบัญชีและอนุมัติได้', friendlyReason);
+      const targetCol = createdExpenseId
+        ? 'urgent_requests'
+        : currentOpPath.startsWith('projects')
+          ? 'projects'
+          : currentOpPath.startsWith('urgent_requests')
+            ? 'urgent_requests'
+            : 'expenses';
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: 'นำเข้าบัญชีและอนุมัติ',
+        targetCollection: targetCol,
+        projectExistsInDb: verifiedProjectExists,
+        alreadySavedExpenseId: createdExpenseId || undefined,
+      });
+      toastError(friendly.title, friendly.message);
     } finally {
       setImportingBusy(false);
     }
@@ -675,6 +727,18 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
                 <div className="font-bold">ตรวจพบรายการนี้ในฐานข้อมูลรายจ่ายแล้ว</div>
                 <div className="mt-0.5 text-emerald-900">
                   เลขที่อ้างอิง {matchedExpense?.emergencyVoucherNo || request.voucherNo} ถูกบันทึกเข้าสู่ระบบบัญชีแล้ว — การกดปุ่มด้านล่างจะไม่สร้างรายการจ่ายซ้ำ และจะอัปเดตสถานะเป็น &ldquo;นำเข้าบัญชีแล้ว&rdquo; ให้ตรงกัน
+                </div>
+              </div>
+            </div>
+          )}
+
+          {!alreadyImportedInDb && isBrokenLink && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold">รายการนี้ยังตกหล่นในฐานข้อมูลรายจ่ายบัญชี</div>
+                <div className="mt-0.5 text-amber-900">
+                  สถานะคำขอเดิมระบุว่านำเข้าแล้ว แต่ตรวจไม่พบเอกสารในฝั่งรายจ่ายบัญชี — กดปุ่มด้านล่างเพื่อบันทึกลงบัญชีอย่างถูกต้อง
                 </div>
               </div>
             </div>

@@ -418,6 +418,32 @@ export const FIELD_LIMITS = {
   maxTeamUids: 30,
 };
 
-export function clampString(value: string | undefined, max: number): string {
-  return (value ?? '').trim().slice(0, max);
+export function getUtf8ByteLength(value: string | undefined): number {
+  if (!value) return 0;
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(value).length;
+  }
+  return unescape(encodeURIComponent(value)).length;
+}
+
+export function clampString(value: string | undefined, maxBytes: number): string {
+  const trimmed = (value ?? '').trim();
+  if (!trimmed || maxBytes <= 0) return '';
+  if (getUtf8ByteLength(trimmed) <= maxBytes) return trimmed;
+
+  // Binary search / safe code-point slice so multi-byte Thai characters never exceed Firestore UTF-8 byte limits
+  const chars = Array.from(trimmed);
+  let out = '';
+  let usedBytes = 0;
+  const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+  for (const ch of chars) {
+    const chBytes = encoder
+      ? encoder.encode(ch).length
+      : unescape(encodeURIComponent(ch)).length;
+    if (usedBytes + chBytes > maxBytes) break;
+    out += ch;
+    usedBytes += chBytes;
+  }
+  return out.trim();
 }

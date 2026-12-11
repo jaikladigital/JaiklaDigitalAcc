@@ -49,7 +49,9 @@ import {
   buildSanitizedUrgentRequestDoc,
   findMatchedExpenseForUrgentRequest,
   getEffectiveUrgentRequestStatus,
+  hasBrokenExpenseLink,
 } from '../utils/urgentReconciliation';
+import { formatFriendlyAccountingError } from '../utils/thaiErrorMessages';
 import { closeSwal, showUploadLoading, toastError, toastSuccess } from '../utils/swal';
 import { ModalPortal } from './ModalPortal';
 import { ThaiDatePickerField } from './ThaiDatePickerField';
@@ -103,6 +105,10 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
     [request, expenses]
   );
   const isAlreadyImported = effectiveStatus === 'imported';
+  const isMissingInExpenses = useMemo(
+    () => expenses.length > 0 && hasBrokenExpenseLink(request, expenses),
+    [request, expenses]
+  );
   const linkedExpenseId = matchedExpense?.id || (request.importedExpenseId || '').trim();
 
   const [payerType, setPayerType] = useState<EmergencyPayerType>(request.payerType || 'employee');
@@ -467,8 +473,11 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
       }
     } catch (error) {
       logFirestoreError(error, OperationType.UPDATE, `urgent_requests/${request.id}`);
-      const errMsg = error instanceof Error ? error.message : 'กรุณาลองใหม่อีกครั้ง';
-      toastError('บันทึกข้อมูลคำขอไม่สำเร็จ', errMsg);
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: 'บันทึกข้อมูลคำขอเบิกด่วน',
+        targetCollection: 'urgent_requests',
+      });
+      toastError(friendly.title, friendly.message);
     } finally {
       setSaving(false);
     }
@@ -713,6 +722,15 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                         <span>ซิงก์รูปหลักฐานใหม่ไปยังรายการบัญชีที่นำเข้าแล้วด้วย</span>
                       </label>
                     )}
+                  </div>
+                )}
+
+                {!isAlreadyImported && isMissingInExpenses && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-[11px] text-amber-950 leading-relaxed flex items-start gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                    <span>
+                      คำขอนี้เคยมีสถานะระบุว่านำเข้าแล้ว แต่ตรวจไม่พบข้อมูลในระบบรายจ่ายบัญชี กดปุ่ม &ldquo;บันทึกและนำเข้าบัญชี&rdquo; เพื่อลงบัญชีให้ถูกต้อง
+                    </span>
                   </div>
                 )}
               </div>
