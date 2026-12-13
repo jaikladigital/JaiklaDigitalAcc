@@ -1,10 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   addDoc,
   collection,
   deleteDoc,
   doc,
-  getDoc,
+  getDocFromServer,
   serverTimestamp,
   updateDoc,
 } from 'firebase/firestore';
@@ -34,6 +34,7 @@ import {
 import {
   auth,
   db,
+  ensureImageUrlWithinLimit,
   logFirestoreError,
   OperationType,
   uploadAssetFile,
@@ -82,6 +83,16 @@ import { ThaiDatePickerField } from '../components/ThaiDatePickerField';
 import { ModalPortal } from '../components/ModalPortal';
 import { ThaiText } from '../components/ThaiText';
 import { sendEmergencyCashLineAlert } from '../utils/lineClient';
+import {
+  buildVendorCatalog,
+  rememberVendorEntry,
+} from '../utils/vendorMemory';
+import { VendorAutocompleteInput } from '../components/VendorAutocompleteInput';
+import {
+  FIELD_ERROR_CLASS,
+  FieldErrorText,
+  scrollToFirstFieldError,
+} from '../components/FieldValidationMessage';
 import {
   checkOverheadReadiness,
   detectNonDeductibleVatRisk,
@@ -151,6 +162,22 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   const [amountMode, setAmountMode] = useState<'before_vat' | 'gross_total'>('gross_total');
   const [vatTreatment, setVatTreatment] = useState<VatTreatment>('none');
   const [grossIncludesWhtDeduction, setGrossIncludesWhtDeduction] = useState<boolean>(false);
+  const formRef = useRef<HTMLFormElement>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+
+  const vendorCatalog = useMemo(
+    () => buildVendorCatalog({ suppliers, expenses }),
+    [suppliers, expenses]
+  );
+
+  const clearFieldError = (fieldKey: string) => {
+    setFieldErrors((prev) => {
+      if (!prev[fieldKey]) return prev;
+      const next = { ...prev };
+      delete next[fieldKey];
+      return next;
+    });
+  };
 
   const overheadReadiness = useMemo(
     () => checkOverheadReadiness(company, customers, projects, categories),
@@ -345,6 +372,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     setVatTreatment('none');
     setVatNonDeductible(false);
     setGrossIncludesWhtDeduction(false);
+    setFieldErrors({});
     setShowModal(true);
   };
 
@@ -385,6 +413,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     setOcrStatus('idle');
     setOcrNote('');
     setOcrUnreadableFields([]);
+    setFieldErrors({});
     setShowModal(true);
   };
 
@@ -548,7 +577,8 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         uploadAssetFile(`expense_receipts/${targetProjectId}/${Date.now()}_${file.name}`, file),
         scanReceiptFile(file),
       ]);
-      setForm((prev) => ({ ...prev, receiptUrl: clampString(url, 59500) }));
+      const { url: safeReceiptUrl } = await ensureImageUrlWithinLimit(url, 42000, 640, 0.64);
+      setForm((prev) => ({ ...prev, receiptUrl: safeReceiptUrl }));
       closeSwal();
       applyOcrToExpenseForm(ocrRes);
       toastSuccess('อัปโหลดใบเสร็จและดึงข้อมูลเบื้องต้นแล้ว');
@@ -573,7 +603,8 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         `expense_receipts/${targetProjectId}/extra_${Date.now()}_${file.name}`,
         file
       );
-      setForm((prev) => ({ ...prev, extraPhotoUrl: clampString(url, 59500) }));
+      const { url: safeExtraUrl } = await ensureImageUrlWithinLimit(url, 42000, 640, 0.64);
+      setForm((prev) => ({ ...prev, extraPhotoUrl: safeExtraUrl }));
       closeSwal();
       toastSuccess('แนบรูปหลักฐานเพิ่มเติมเรียบร้อยแล้ว');
     } catch (error) {
@@ -601,17 +632,37 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     if (!uid) return;
 
     const proj = projects.find((p) => p.id === form.projectId);
-    if (!proj) {
-      toastError('กรุณาเลือกโปรเจกต์ / Event');
-      return;
-    }
-
     const supplierName = clampString(form.supplierName, FIELD_LIMITS.companyName);
     const description = clampString(form.description, FIELD_LIMITS.description);
-    if (!supplierName || !description) {
-      toastError('กรุณากรอกชื่อผู้รับเงินและรายละเอียดค่าใช้จ่าย');
+    const nextErrors: Record<string, string> = {};
+
+    if (!proj) {
+      nextErrors.projectId = 'กรุณาเลือกโปรเจกต์ / ศูนย์ต้นทุน (Event Name)';
+    }
+    if (!form.paymentDate || form.paymentDate.trim().length < 8) {
+      nextErrors.paymentDate = 'กรุณาระบุวันที่จ่ายเงิน';
+    }
+    if (!supplierName) {
+      nextErrors.supplierName = 'กรุณากรอกชื่อร้านค้า / ผู้รับเงิน';
+    }
+    if (!description) {
+      nextErrors.description = 'กรุณากรอกรายละเอียดค่าใช้จ่าย';
+    }
+    if ((Number(form.amount) || 0) <= 0) {
+      nextErrors.amount = 'กรุณาระบุจำนวนเงินมากกว่า 0 บาท';
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      scrollToFirstFieldError(formRef.current);
+      toastError(
+        'กรุณากรอกข้อมูลในช่องที่จำเป็นให้ครบถ้วน',
+        Object.values(nextErrors)[0]
+      );
       return;
     }
+    setFieldErrors({});
+    if (!proj) return;
 
     const sanitizedTeamUids = teamUids.filter(
       (id): id is string => typeof id === 'string' && id.trim().length > 0
@@ -637,60 +688,68 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       ? clampString(`${baseCleanDescription} [รวม VAT ต้องห้ามเป็นค่าใช้จ่าย]`, FIELD_LIMITS.description)
       : clampString(baseCleanDescription, FIELD_LIMITS.description);
 
-    const payload = {
-      projectId: proj.id,
-      eventName: clampString(proj.eventName, FIELD_LIMITS.eventName),
-      supplierId: clampString(form.supplierId, 120),
-      supplierName,
-      supplierTaxId: clampString(form.supplierTaxId, FIELD_LIMITS.taxId),
-      supplierAddress: clampString(form.supplierAddress, FIELD_LIMITS.address),
-      payeeEntityType: form.payeeEntityType,
-      whtFormType: resolvedFormType,
-      whtIncomeCode: clampString(form.whtIncomeCode, 60),
-      categoryId: clampString(form.categoryId, 120),
-      categoryName: clampString(form.categoryName, 150),
-      description: finalDescription,
-      amount: effectiveExpenseAmount,
-      vatRate: calcResult.vatRateStored,
-      vatAmount: computedVat,
-      vatTreatment: calcResult.vatTreatment,
-      preVatBaseAmount: calcResult.preVatBaseAmount,
-      nonDeductibleVatAmount: calcResult.nonDeductibleVatAmount,
-      whtRate: Number(form.whtRate) || 0,
-      whtAmount: computedWht,
-      netPaid: computedNetPaid,
-      paymentDate: form.paymentDate,
-      monthYear: getMonthYearFromDate(form.paymentDate),
-      receiptUrl: clampString(form.receiptUrl, 58000),
-      extraPhotoUrl: clampString(form.extraPhotoUrl, 58000),
-      scanFileUrl: clampString(form.scanFileUrl || '', 2000),
-      scanFileName: clampString(form.scanFileName, 240),
-      scanFileType: clampString(form.scanFileType, 90),
-      scanPageCount: Number(form.scanPageCount) || 0,
-      scanFileSizeBytes: Number(form.scanFileSizeBytes) || 0,
-      wht50TawiNo: editingExpense?.wht50TawiNo || '',
-      wht50TawiIssued: editingExpense?.wht50TawiIssued || false,
-      incomeType50Tawi: clampString(form.incomeType50Tawi, 200),
-      teamUids: activeTeam,
-      updatedAt: serverTimestamp(),
-    };
-
-    const ruleCheck = validateExpensePayloadForRules({
-      ...payload,
-      createdBy: editingExpense ? editingExpense.createdBy : uid,
-    });
-    if (!ruleCheck.ok) {
-      toastError(
-        'ข้อมูลยังไม่ครบถ้วนตามเงื่อนไขบัญชี',
-        ruleCheck.reason || 'กรุณาตรวจสอบข้อมูลและลองใหม่อีกครั้ง'
-      );
-      return;
-    }
-
     let projectExistsInDb: boolean | undefined = undefined;
 
     try {
-      const projSnap = await getDoc(doc(db, 'projects', proj.id));
+      const [{ url: safeReceiptUrl }, { url: safeExtraPhotoUrl }] = await Promise.all([
+        ensureImageUrlWithinLimit(form.receiptUrl, 42000, 640, 0.64),
+        ensureImageUrlWithinLimit(form.extraPhotoUrl, 42000, 640, 0.64),
+      ]);
+
+      const payload = {
+        projectId: proj.id,
+        eventName: clampString(proj.eventName, FIELD_LIMITS.eventName),
+        supplierId: clampString(form.supplierId, 120),
+        supplierName,
+        supplierTaxId: clampString(form.supplierTaxId, FIELD_LIMITS.taxId),
+        supplierAddress: clampString(form.supplierAddress, FIELD_LIMITS.address),
+        payeeEntityType: form.payeeEntityType,
+        whtFormType: resolvedFormType,
+        whtIncomeCode: clampString(form.whtIncomeCode, 60),
+        categoryId: clampString(form.categoryId, 120),
+        categoryName: clampString(form.categoryName, 150),
+        description: finalDescription,
+        amount: effectiveExpenseAmount,
+        vatRate: calcResult.vatRateStored,
+        vatAmount: computedVat,
+        vatTreatment: calcResult.vatTreatment,
+        preVatBaseAmount: calcResult.preVatBaseAmount,
+        nonDeductibleVatAmount: calcResult.nonDeductibleVatAmount,
+        whtRate: Number(form.whtRate) || 0,
+        whtAmount: computedWht,
+        netPaid: computedNetPaid,
+        paymentDate: form.paymentDate,
+        monthYear: getMonthYearFromDate(form.paymentDate),
+        receiptUrl: safeReceiptUrl,
+        extraPhotoUrl: safeExtraPhotoUrl,
+        scanFileUrl: clampString(form.scanFileUrl || '', 2000),
+        scanFileName: clampString(form.scanFileName, 240),
+        scanFileType: clampString(form.scanFileType, 90),
+        scanPageCount: Number(form.scanPageCount) || 0,
+        scanFileSizeBytes: Number(form.scanFileSizeBytes) || 0,
+        wht50TawiNo: editingExpense?.wht50TawiNo || '',
+        wht50TawiIssued: editingExpense?.wht50TawiIssued || false,
+        incomeType50Tawi: clampString(form.incomeType50Tawi, 200),
+        teamUids: activeTeam,
+        updatedAt: serverTimestamp(),
+      };
+
+      const ruleCheck = validateExpensePayloadForRules(
+        {
+          ...payload,
+          createdBy: editingExpense ? editingExpense.createdBy : uid,
+        },
+        { isUpdate: Boolean(editingExpense) }
+      );
+      if (!ruleCheck.ok) {
+        toastError(
+          'ข้อมูลยังไม่ครบถ้วนตามเงื่อนไขบัญชี',
+          ruleCheck.reason || 'กรุณาตรวจสอบข้อมูลและลองใหม่อีกครั้ง'
+        );
+        return;
+      }
+
+      const projSnap = await getDocFromServer(doc(db, 'projects', proj.id));
       projectExistsInDb = projSnap.exists();
       if (!projectExistsInDb) {
         toastError(
@@ -711,6 +770,15 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         });
         toastSuccess('บันทึกรายจ่ายเข้าโปรเจกต์เรียบร้อย');
       }
+      rememberVendorEntry({
+        name: supplierName,
+        taxId: form.supplierTaxId,
+        address: form.supplierAddress,
+        entityType: form.payeeEntityType,
+        categoryId: form.categoryId,
+        categoryName: form.categoryName,
+        supplierId: form.supplierId,
+      });
       setEditingExpense(null);
       setShowModal(false);
     } catch (error) {
@@ -1951,6 +2019,8 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
             </div>
             <form
               id="expense-edit-form"
+              ref={formRef}
+              noValidate
               onSubmit={handleSaveExpense}
               className="p-4 sm:p-5 overflow-y-auto overscroll-contain flex-1 min-h-0"
             >
@@ -2182,7 +2252,10 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                   </div>
                 </div>
 
-                <div className="col-12 col-lg-7">
+                <div
+                  className="col-12 col-lg-7"
+                  data-field-error={fieldErrors.projectId ? 'true' : undefined}
+                >
                   <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
                     <label className="form-label mb-0">โปรเจกต์ / ศูนย์ต้นทุน (Event Name) *</label>
                     {!overheadReadiness.isFullyReady && (
@@ -2198,10 +2271,13 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                     )}
                   </div>
                   <select
-                    className="form-select"
+                    className={`form-select ${fieldErrors.projectId ? FIELD_ERROR_CLASS : ''}`}
                     required
                     value={form.projectId}
-                    onChange={(e) => setForm({ ...form, projectId: e.target.value })}
+                    onChange={(e) => {
+                      clearFieldError('projectId');
+                      setForm({ ...form, projectId: e.target.value });
+                    }}
                   >
                     {projects.map((p) => (
                       <option key={p.id} value={p.id}>
@@ -2209,8 +2285,12 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                       </option>
                     ))}
                   </select>
+                  <FieldErrorText message={fieldErrors.projectId} />
                 </div>
-                <div className="col-12 col-lg-5">
+                <div
+                  className="col-12 col-lg-5"
+                  data-field-error={fieldErrors.paymentDate ? 'true' : undefined}
+                >
                   <ThaiDatePickerField
                     label={
                       <>
@@ -2221,9 +2301,13 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                       </>
                     }
                     value={form.paymentDate}
-                    onChange={(nextIso) => setForm({ ...form, paymentDate: nextIso })}
-                    highlighted={ocrUnreadableFields.includes('receiptDate')}
+                    onChange={(nextIso) => {
+                      clearFieldError('paymentDate');
+                      setForm({ ...form, paymentDate: nextIso });
+                    }}
+                    highlighted={ocrUnreadableFields.includes('receiptDate') || Boolean(fieldErrors.paymentDate)}
                   />
+                  <FieldErrorText message={fieldErrors.paymentDate} />
                 </div>
 
                 <div className="col-12">
@@ -2255,7 +2339,10 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                   <select
                     className="form-select"
                     value={form.supplierId}
-                    onChange={(e) => handleSelectSupplier(e.target.value)}
+                    onChange={(e) => {
+                      clearFieldError('supplierName');
+                      handleSelectSupplier(e.target.value);
+                    }}
                   >
                     <option value="">-- กรอกเอง / เลือกซัพพลายเยอร์ --</option>
                     {suppliers.map((s) => (
@@ -2267,22 +2354,47 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                 </div>
                 <div className="col-md-6">
                   <label className="form-label">
-                    ชื่อผู้รับเงิน / ซัพพลายเยอร์ *
+                    ชื่อผู้รับเงิน / ร้านค้า / ซัพพลายเยอร์ *
                     {ocrUnreadableFields.includes('vendorName') && (
                       <span className="text-amber-700 ms-1">(พิมพ์เพิ่ม)</span>
                     )}
                   </label>
-                  <input
-                    type="text"
+                  <VendorAutocompleteInput
+                    value={form.supplierName}
+                    onChange={(nextVal) => {
+                      clearFieldError('supplierName');
+                      setForm({ ...form, supplierName: nextVal });
+                    }}
+                    onSelectVendor={(vendor) => {
+                      clearFieldError('supplierName');
+                      const matchedCat = vendor.categoryId
+                        ? categories.find((c) => c.id === vendor.categoryId)
+                        : vendor.categoryName
+                          ? categories.find((c) => c.name === vendor.categoryName)
+                          : undefined;
+                      setForm((prev) => ({
+                        ...prev,
+                        supplierName: vendor.name,
+                        supplierTaxId: vendor.taxId || prev.supplierTaxId,
+                        supplierAddress: vendor.address || prev.supplierAddress,
+                        payeeEntityType: vendor.entityType || prev.payeeEntityType,
+                        supplierId: vendor.supplierId || prev.supplierId,
+                        categoryId: matchedCat?.id || prev.categoryId,
+                        categoryName: matchedCat?.name || vendor.categoryName || prev.categoryName,
+                      }));
+                    }}
+                    catalog={vendorCatalog}
+                    descriptionContext={form.description}
+                    amountContext={calcResult.grossTotal}
+                    placeholder="พิมพ์ชื่อร้านค้า บริษัท หรือกด AI ไกด์..."
                     className={`form-control ${
                       ocrUnreadableFields.includes('vendorName')
                         ? 'border-amber-400 bg-amber-50/40'
                         : ''
                     }`}
-                    required
-                    value={form.supplierName}
-                    onChange={(e) => setForm({ ...form, supplierName: e.target.value })}
+                    error={fieldErrors.supplierName}
                   />
+                  <FieldErrorText message={fieldErrors.supplierName} />
                 </div>
 
                 <div className="col-md-5">
@@ -2384,7 +2496,10 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                   />
                 </div>
 
-                <div className="col-12">
+                <div
+                  className="col-12"
+                  data-field-error={fieldErrors.description ? 'true' : undefined}
+                >
                   <label className="form-label">
                     รายละเอียดค่าใช้จ่าย *
                     {ocrUnreadableFields.includes('description') && (
@@ -2394,15 +2509,21 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                   <input
                     type="text"
                     className={`form-control ${
-                      ocrUnreadableFields.includes('description')
-                        ? 'border-amber-400 bg-amber-50/40'
-                        : ''
+                      fieldErrors.description
+                        ? FIELD_ERROR_CLASS
+                        : ocrUnreadableFields.includes('description')
+                          ? 'border-amber-400 bg-amber-50/40'
+                          : ''
                     }`}
                     required
                     value={form.description}
-                    onChange={(e) => setForm({ ...form, description: e.target.value })}
+                    onChange={(e) => {
+                      clearFieldError('description');
+                      setForm({ ...form, description: e.target.value });
+                    }}
                     placeholder="เช่น ค่าจ้างทีมถ่ายทำวิดีโอ / ค่าเช่าอุปกรณ์ไฟ"
                   />
+                  <FieldErrorText message={fieldErrors.description} />
                 </div>
 
                 {/* Amount & VAT Treatment Calculator */}
@@ -2453,7 +2574,10 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                     </div>
 
                     <div className="row g-2">
-                      <div className="col-md-4">
+                      <div
+                        className="col-md-4"
+                        data-field-error={fieldErrors.amount ? 'true' : undefined}
+                      >
                         <label className="form-label text-xs mb-1">
                           {amountMode === 'gross_total'
                             ? 'ยอดรวมตามบิล (บาท) *'
@@ -2466,19 +2590,23 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                           type="text"
                           inputMode="decimal"
                           className={`form-control font-mono-num fw-bold ${
-                            ocrUnreadableFields.includes('amount')
-                              ? 'border-amber-400 bg-amber-50/40'
-                              : ''
+                            fieldErrors.amount
+                              ? FIELD_ERROR_CLASS
+                              : ocrUnreadableFields.includes('amount')
+                                ? 'border-amber-400 bg-amber-50/40'
+                                : ''
                           }`}
                           required
                           placeholder="0.00"
                           value={amountInput}
                           onChange={(e) => {
+                            clearFieldError('amount');
                             const { text, value } = sanitizeDecimalInput(e.target.value);
                             setAmountInput(text);
                             setForm({ ...form, amount: value });
                           }}
                         />
+                        <FieldErrorText message={fieldErrors.amount} />
                       </div>
                       <div className="col-6 col-md-4">
                         <label className="form-label text-xs mb-1">ภาษีมูลค่าเพิ่ม VAT (%)</label>

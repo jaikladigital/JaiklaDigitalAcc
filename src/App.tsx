@@ -1147,6 +1147,7 @@ function MainApp() {
             <StorageView
               documents={documents}
               expenses={expenses}
+              urgentRequests={urgentRequests}
               customers={customers}
               suppliers={suppliers}
               projects={projects}

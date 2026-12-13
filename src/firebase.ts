@@ -149,9 +149,25 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
+const utf8ByteEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+export function getStringUtf8Bytes(value: string | undefined): number {
+  if (!value) return 0;
+  return utf8ByteEncoder
+    ? utf8ByteEncoder.encode(value).length
+    : unescape(encodeURIComponent(value)).length;
+}
+
+export function isOversizedInlineImage(
+  url: string | undefined,
+  thresholdBytes = 42000
+): boolean {
+  if (!url) return false;
+  return url.startsWith('data:image/') && getStringUtf8Bytes(url) > thresholdBytes;
+}
+
 /**
- * Compresses an image file to a lightweight Data URL fallback when Firebase Storage
- * bucket permissions are restricted, or uploads directly to Firebase Storage.
+ * Loads an HTMLImageElement from a File using object URL with FileReader fallback.
  */
 function loadImageElementFromFile(file: File): Promise<{
   img: HTMLImageElement;
@@ -206,13 +222,25 @@ function loadImageElementFromFile(file: File): Promise<{
   });
 }
 
+function loadImageElementFromSrc(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    if (!src.startsWith('data:') && !src.startsWith('blob:')) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('ไม่สามารถอ่านข้อมูลรูปภาพเดิมเพื่อปรับขนาดได้'));
+    img.src = src;
+  });
+}
+
 function encodeCanvasCompact(
   source: HTMLImageElement | HTMLCanvasElement,
   srcWidth: number,
   srcHeight: number,
   maxWidth: number,
   quality: number
-): { canvas: HTMLCanvasElement; dataUrl: string } {
+): { canvas: HTMLCanvasElement; dataUrl: string; bytes: number } {
   const scale = Math.min(1, maxWidth / Math.max(1, srcWidth));
   const targetW = Math.max(1, Math.round(srcWidth * scale));
   const targetH = Math.max(1, Math.round(srcHeight * scale));
@@ -229,65 +257,163 @@ function encodeCanvasCompact(
 
   const jpegUrl = canvas.toDataURL('image/jpeg', quality);
   const webpUrl = canvas.toDataURL('image/webp', quality);
+  const jpegBytes = getStringUtf8Bytes(jpegUrl);
+  const webpBytes = getStringUtf8Bytes(webpUrl);
   const bestUrl =
-    webpUrl.startsWith('data:image/webp') && webpUrl.length < jpegUrl.length
+    webpUrl.startsWith('data:image/webp') && webpBytes > 0 && webpBytes < jpegBytes
       ? webpUrl
       : jpegUrl;
-  return { canvas, dataUrl: bestUrl };
+  return { canvas, dataUrl: bestUrl, bytes: Math.min(jpegBytes, webpBytes || jpegBytes) };
 }
 
-async function compressImageToDataUrl(
-  file: File,
-  maxWidth = 800,
-  quality = 0.72
-): Promise<string> {
-  const { img, cleanup } = await loadImageElementFromFile(file);
-  try {
-    const srcW = img.naturalWidth || img.width;
-    const srcH = img.naturalHeight || img.height;
-    return encodeCanvasCompact(img, srcW, srcH, maxWidth, quality).dataUrl;
-  } finally {
-    cleanup();
+function encodeImageUnderByteLimit(
+  img: HTMLImageElement,
+  maxBytes: number,
+  preferredMaxWidth = 960,
+  preferredQuality = 0.76
+): { dataUrl: string; bytes: number } {
+  const srcW = Math.max(1, img.naturalWidth || img.width || 1);
+  const srcH = Math.max(1, img.naturalHeight || img.height || 1);
+
+  const ladder: Array<[number, number]> = [
+    [preferredMaxWidth, preferredQuality],
+    [760, Math.min(preferredQuality, 0.68)],
+    [600, Math.min(preferredQuality, 0.6)],
+    [480, Math.min(preferredQuality, 0.52)],
+    [380, Math.min(preferredQuality, 0.44)],
+    [300, Math.min(preferredQuality, 0.36)],
+    [240, Math.min(preferredQuality, 0.3)],
+    [180, Math.min(preferredQuality, 0.25)],
+  ];
+
+  let currentSource: HTMLImageElement | HTMLCanvasElement = img;
+  let currentW = srcW;
+  let currentH = srcH;
+  let lastResult = { dataUrl: '', bytes: Number.MAX_SAFE_INTEGER };
+
+  for (const [w, q] of ladder) {
+    const res = encodeCanvasCompact(currentSource, currentW, currentH, w, q);
+    lastResult = { dataUrl: res.dataUrl, bytes: res.bytes };
+    if (res.bytes > 0 && res.bytes <= maxBytes) {
+      return lastResult;
+    }
+    currentSource = res.canvas;
+    currentW = res.canvas.width;
+    currentH = res.canvas.height;
   }
+
+  // Final aggressive safeguard loop so Data URL NEVER exceeds Firestore limits
+  let safetyW = Math.max(96, Math.round(currentW * 0.8));
+  let safetyQ = 0.24;
+  for (let i = 0; i < 4 && lastResult.bytes > maxBytes; i++) {
+    const res = encodeCanvasCompact(currentSource, currentW, currentH, safetyW, safetyQ);
+    lastResult = { dataUrl: res.dataUrl, bytes: res.bytes };
+    if (res.bytes <= maxBytes) break;
+    currentSource = res.canvas;
+    currentW = res.canvas.width;
+    currentH = res.canvas.height;
+    safetyW = Math.max(72, Math.round(safetyW * 0.78));
+    safetyQ = Math.max(0.18, safetyQ - 0.03);
+  }
+
+  return lastResult;
 }
 
 export async function compressImageFileToLimit(
   file: File,
-  maxLen = 52000
+  maxBytes = 42000
 ): Promise<string> {
   const { img, cleanup } = await loadImageElementFromFile(file);
   try {
-    const srcW = img.naturalWidth || img.width;
-    const srcH = img.naturalHeight || img.height;
-    const attempts: Array<[number, number]> = [
-      [820, 0.72],
-      [600, 0.62],
-      [440, 0.52],
-      [320, 0.42],
-    ];
-    let currentSource: HTMLImageElement | HTMLCanvasElement = img;
-    let currentW = srcW;
-    let currentH = srcH;
-    let lastUrl = '';
-
-    for (const [w, q] of attempts) {
-      const { canvas, dataUrl } = encodeCanvasCompact(
-        currentSource,
-        currentW,
-        currentH,
-        w,
-        q
-      );
-      lastUrl = dataUrl;
-      if (dataUrl.length <= maxLen) return dataUrl;
-      currentSource = canvas;
-      currentW = canvas.width;
-      currentH = canvas.height;
-    }
-    return encodeCanvasCompact(currentSource, currentW, currentH, 240, 0.35).dataUrl || lastUrl;
+    return encodeImageUnderByteLimit(img, maxBytes).dataUrl;
   } finally {
     cleanup();
   }
+}
+
+/**
+ * Re-encodes any existing inline image Data URL (or oversized image) cleanly using Canvas
+ * so that both newly uploaded receipts and legacy database images stay under `maxBytes`.
+ * Never truncates base64 text.
+ */
+export async function ensureImageUrlWithinLimit(
+  urlOrDataUrl: string | undefined,
+  maxBytes = 42000,
+  preferredMaxWidth = 640,
+  preferredQuality = 0.64
+): Promise<{
+  url: string;
+  beforeBytes: number;
+  afterBytes: number;
+  reencoded: boolean;
+}> {
+  const trimmed = (urlOrDataUrl || '').trim();
+  if (!trimmed) {
+    return { url: '', beforeBytes: 0, afterBytes: 0, reencoded: false };
+  }
+
+  const beforeBytes = getStringUtf8Bytes(trimmed);
+
+  if (trimmed.startsWith('data:image/')) {
+    if (beforeBytes <= maxBytes) {
+      return { url: trimmed, beforeBytes, afterBytes: beforeBytes, reencoded: false };
+    }
+    try {
+      const img = await loadImageElementFromSrc(trimmed);
+      const { dataUrl, bytes } = encodeImageUnderByteLimit(
+        img,
+        maxBytes,
+        preferredMaxWidth,
+        preferredQuality
+      );
+      if (dataUrl && bytes > 0 && bytes <= 59500) {
+        return {
+          url: dataUrl,
+          beforeBytes,
+          afterBytes: bytes,
+          reencoded: true,
+        };
+      }
+    } catch {
+      // Legacy image might have been corrupted earlier; avoid throwing if <= 59KB
+      if (beforeBytes <= 59000) {
+        return { url: trimmed, beforeBytes, afterBytes: beforeBytes, reencoded: false };
+      }
+      return { url: '', beforeBytes, afterBytes: 0, reencoded: true };
+    }
+  }
+
+  // Remote HTTPS Storage URLs are short links (< 2KB)
+  if (beforeBytes <= 59000) {
+    return { url: trimmed, beforeBytes, afterBytes: beforeBytes, reencoded: false };
+  }
+
+  return { url: '', beforeBytes, afterBytes: 0, reencoded: true };
+}
+
+async function prepareUploadBlob(file: File): Promise<Blob | File> {
+  if (!file.type.startsWith('image/') || file.size <= 350 * 1024) {
+    return file;
+  }
+  try {
+    const { img, cleanup } = await loadImageElementFromFile(file);
+    try {
+      const srcW = Math.max(1, img.naturalWidth || img.width);
+      const srcH = Math.max(1, img.naturalHeight || img.height);
+      const { canvas } = encodeCanvasCompact(img, srcW, srcH, 1280, 0.78);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/webp', 0.78)
+      );
+      if (blob && blob.size > 0 && blob.size < file.size) {
+        return blob;
+      }
+    } finally {
+      cleanup();
+    }
+  } catch {
+    // Fall back to original file
+  }
+  return file;
 }
 
 export async function uploadAssetFile(
@@ -296,13 +422,19 @@ export async function uploadAssetFile(
   onProgress?: (pct: number) => void
 ): Promise<string> {
   try {
+    const payloadBlob = await prepareUploadBlob(file);
     const storageRef = ref(storage, storagePath);
-    const task = uploadBytesResumable(storageRef, file);
+    const task = uploadBytesResumable(storageRef, payloadBlob);
 
     const url = await new Promise<string>((resolve, reject) => {
       const timeout = window.setTimeout(() => {
+        try {
+          task.cancel();
+        } catch {
+          // ignore
+        }
         reject(new Error('Storage upload timeout'));
-      }, 15000);
+      }, 9000);
 
       task.on(
         'state_changed',
@@ -328,17 +460,9 @@ export async function uploadAssetFile(
     });
     return url;
   } catch {
-    // Fallback to compact WebP Data URL if Storage bucket CORS/rules block direct upload
+    // Fallback to byte-guaranteed compressed WebP/JPEG Data URL if Storage bucket is restricted or slow
     if (file.type.startsWith('image/')) {
-      const dataUrl = await compressImageToDataUrl(file, 720, 0.72);
-      if (dataUrl.length <= 50000) {
-        return dataUrl;
-      }
-      const smaller = await compressImageToDataUrl(file, 460, 0.58);
-      if (smaller.length <= 55000) {
-        return smaller;
-      }
-      return await compressImageToDataUrl(file, 320, 0.45);
+      return await compressImageFileToLimit(file, 42000);
     }
     throw new Error('ไม่สามารถอัปโหลดไฟล์ไปยัง Firebase Storage ได้ กรุณาตรวจสอบสิทธิ์ Storage Bucket');
   }

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { deleteDoc, doc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { deleteDoc, doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import {
   BarChart,
   Bar,
@@ -43,6 +43,7 @@ import {
   Project,
   ServiceCategory,
   Supplier,
+  UrgentExpenseRequest,
   UserProfile,
 } from '../types/accounting';
 import { formatShortDate, formatTHB } from '../utils/formatters';
@@ -63,12 +64,14 @@ import {
   toastSuccess,
 } from '../utils/swal';
 import { formatThaiLineBreaks } from '../utils/thaiText';
+import { buildSanitizedUrgentRequestDoc } from '../utils/urgentReconciliation';
 import { ModalPortal } from '../components/ModalPortal';
 import { ThaiText } from '../components/ThaiText';
 
 interface StorageViewProps {
   documents: AccountingDocument[];
   expenses: Expense[];
+  urgentRequests?: UrgentExpenseRequest[];
   customers: Customer[];
   suppliers: Supplier[];
   projects: Project[];
@@ -82,6 +85,7 @@ type StorageSubTab = 'images' | 'records' | 'cloud';
 export const StorageView: React.FC<StorageViewProps> = ({
   documents,
   expenses,
+  urgentRequests = [],
   customers,
   suppliers,
   projects,
@@ -128,6 +132,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
       analyzeWorkspaceStorage({
         documents,
         expenses,
+        urgentRequests,
         customers,
         suppliers,
         projects,
@@ -135,7 +140,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
         company,
         storageFiles,
       }),
-    [documents, expenses, customers, suppliers, projects, categories, company, storageFiles]
+    [documents, expenses, urgentRequests, customers, suppliers, projects, categories, company, storageFiles]
   );
 
   // Check Firestore update permission for an expense record
@@ -316,8 +321,11 @@ export const StorageView: React.FC<StorageViewProps> = ({
         canEditExpenseRecord(e.expense) &&
         (selectedImageKeys.size === 0 || selectedImageKeys.has(e.key))
     );
+    const urgentCandidates =
+      isAdmin && selectedImageKeys.size === 0 ? report.urgentOversizedImages : [];
 
-    if (candidates.length === 0) {
+    const totalCandidates = candidates.length + urgentCandidates.length;
+    if (totalCandidates === 0) {
       toastError(
         'ไม่พบรูปภาพที่ต้องบีบอัดเพิ่มเติม',
         'รูปภาพในช่วงที่เลือกมีขนาดกะทัดรัดอยู่แล้ว หรืออยู่นอกสิทธิ์การแก้ไข'
@@ -326,14 +334,14 @@ export const StorageView: React.FC<StorageViewProps> = ({
     }
 
     const ok = await confirmAction(
-      `บีบอัดรูปภาพ ${candidates.length} รายการ?`,
-      'ระบบจะย่อความละเอียดและแปลงเป็น WebP คุณภาพเหมาะสำหรับตรวจสอบใบเสร็จ โดยยังเก็บภาพไว้ดูย้อนหลังได้ตามปกติ',
+      `บีบอัดรูปภาพ ${totalCandidates} รายการ?`,
+      'ระบบจะย่อความละเอียดและแปลงเป็น WebP/JPEG คุณภาพเหมาะสำหรับตรวจสอบใบเสร็จ (ไม่เกิน ~40 KB) โดยยังเก็บภาพไว้ดูย้อนหลังได้ตามปกติ',
       'เริ่มบีบอัดรูปภาพ'
     );
     if (!ok) return;
 
     setBusyAction(true);
-    showUploadLoading(`กำลังบีบอัดรูปภาพ ${candidates.length} รายการ...`);
+    showUploadLoading(`กำลังบีบอัดรูปภาพ ${totalCandidates} รายการ...`);
     let savedBytes = 0;
     let updatedCount = 0;
 
@@ -350,7 +358,7 @@ export const StorageView: React.FC<StorageViewProps> = ({
         const patch: Record<string, unknown> = { updatedAt: serverTimestamp() };
         let changed = false;
         for (const item of entries) {
-          const res = await recompressImageDataUrl(item.url, 460, 0.54);
+          const res = await recompressImageDataUrl(item.url, 460, 0.54, 42000);
           if (res.reduced) {
             patch[item.slot] = res.optimizedUrl;
             savedBytes += res.beforeBytes - res.afterBytes;
@@ -360,6 +368,48 @@ export const StorageView: React.FC<StorageViewProps> = ({
         }
         if (changed) {
           await updateDoc(doc(db, 'expenses', expId), patch);
+        }
+      }
+
+      // Also compress oversized urgent_requests images when Admin runs batch compression
+      const urgentGrouped = new Map<string, typeof urgentCandidates>();
+      urgentCandidates.forEach((c) => {
+        const list = urgentGrouped.get(c.docId) || [];
+        list.push(c);
+        urgentGrouped.set(c.docId, list);
+      });
+
+      for (const [reqId, items] of urgentGrouped.entries()) {
+        const targetReq = items[0]?.urgentRequest;
+        const patch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+        let changed = false;
+        for (const item of items) {
+          const res = await recompressImageDataUrl(item.url, 460, 0.54, 38000);
+          if (res.reduced) {
+            patch[item.slot] = res.optimizedUrl;
+            savedBytes += res.beforeBytes - res.afterBytes;
+            updatedCount += 1;
+            changed = true;
+          }
+        }
+        if (changed && targetReq) {
+          try {
+            await updateDoc(doc(db, 'urgent_requests', reqId), patch);
+          } catch {
+            await setDoc(
+              doc(db, 'urgent_requests', reqId),
+              buildSanitizedUrgentRequestDoc(targetReq, {
+                receiptUrl:
+                  typeof patch.receiptUrl === 'string' ? patch.receiptUrl : targetReq.receiptUrl,
+                extraPhotoUrl:
+                  typeof patch.extraPhotoUrl === 'string'
+                    ? patch.extraPhotoUrl
+                    : targetReq.extraPhotoUrl,
+                status: targetReq.status || 'pending_review',
+                updatedAt: serverTimestamp(),
+              })
+            );
+          }
         }
       }
 
@@ -1036,12 +1086,15 @@ export const StorageView: React.FC<StorageViewProps> = ({
               </button>
               <button
                 type="button"
-                disabled={busyAction || filteredImages.length === 0}
+                disabled={busyAction || (filteredImages.length === 0 && report.urgentOversizedImages.length === 0)}
                 onClick={handleBatchCompressImages}
                 className="btn btn-sm btn-outline-success inline-flex items-center justify-center gap-1.5 fw-semibold min-h-[36px]"
               >
                 <Minimize2 className="w-3.5 h-3.5" />
-                บีบอัดรูปเก่าให้เล็กลง
+                บีบอัดรูปบิลในฐานข้อมูลให้เล็กลง
+                {isAdmin && report.urgentOversizedImages.length > 0
+                  ? ` (+เบิกด่วน ${report.urgentOversizedImages.length})`
+                  : ''}
               </button>
               <button
                 type="button"

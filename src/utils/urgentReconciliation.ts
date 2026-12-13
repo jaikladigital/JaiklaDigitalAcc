@@ -3,6 +3,7 @@ import {
   clampString,
   Expense,
   FIELD_LIMITS,
+  getUtf8ByteLength,
   UrgentExpenseRequest,
   UrgentRequestStatus,
 } from '../types/accounting';
@@ -292,8 +293,18 @@ export function buildSanitizedUrgentRequestDoc(
       clampString(merged.paymentDate, 30).length >= 8
         ? clampString(merged.paymentDate, 30)
         : new Date().toISOString().slice(0, 10),
-    receiptUrl: clampString(merged.receiptUrl, 58000),
-    extraPhotoUrl: clampString(merged.extraPhotoUrl, 58000),
+    receiptUrl:
+      merged.receiptUrl && merged.receiptUrl.startsWith('data:image/')
+        ? getUtf8ByteLength(merged.receiptUrl) <= 59500
+          ? merged.receiptUrl
+          : ''
+        : clampString(merged.receiptUrl, 58000),
+    extraPhotoUrl:
+      merged.extraPhotoUrl && merged.extraPhotoUrl.startsWith('data:image/')
+        ? getUtf8ByteLength(merged.extraPhotoUrl) <= 59500
+          ? merged.extraPhotoUrl
+          : ''
+        : clampString(merged.extraPhotoUrl, 58000),
     status: overrides.status,
     importedExpenseId: clampString(merged.importedExpenseId, 128),
     lineNotifiedAt: clampString(merged.lineNotifiedAt, 50),

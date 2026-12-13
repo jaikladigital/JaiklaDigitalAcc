@@ -7,14 +7,26 @@ import {
   ChevronUp,
   Edit3,
   FileWarning,
+  Image as ImageIcon,
+  Minimize2,
   RefreshCw,
   Scale,
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { db, logFirestoreError, OperationType } from '../firebase';
+import {
+  auth,
+  db,
+  ensureImageUrlWithinLimit,
+  logFirestoreError,
+  OperationType,
+} from '../firebase';
 import { Expense, UrgentExpenseRequest } from '../types/accounting';
 import { formatShortDate, formatTHB } from '../utils/formatters';
+import {
+  findOversizedDatabaseImages,
+  formatBytes,
+} from '../utils/storageOptimizer';
 import { formatFriendlyAccountingError } from '../utils/thaiErrorMessages';
 import {
   auditUrgentAndExpenseConsistency,
@@ -44,8 +56,131 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
     [urgentRequests, expenses]
   );
 
+  const isAdmin = Boolean(
+    auth.currentUser?.email === 'jaikladigital@gmail.com' && auth.currentUser?.emailVerified
+  );
+  const currentUid = auth.currentUser?.uid || '';
+
+  const oversizedImages = useMemo(
+    () =>
+      findOversizedDatabaseImages(
+        expenses,
+        urgentRequests,
+        28000,
+        currentUid,
+        isAdmin
+      ),
+    [expenses, urgentRequests, currentUid, isAdmin]
+  );
+
   const [expanded, setExpanded] = useState<boolean>(audit.hasAttentionItems);
   const [syncingAll, setSyncingAll] = useState(false);
+  const [compressingImages, setCompressingImages] = useState(false);
+  const [compressProgress, setCompressProgress] = useState<{ done: number; total: number } | null>(
+    null
+  );
+
+  const handleCompressOversizedImages = async () => {
+    if (compressingImages || oversizedImages.length === 0) return;
+    setCompressingImages(true);
+    setCompressProgress({ done: 0, total: oversizedImages.length });
+
+    let compressedFiles = 0;
+    let totalSavedBytes = 0;
+    let lastError: unknown = null;
+
+    // Group by collection + docId so each Firestore doc is updated at most once
+    const grouped = new Map<string, typeof oversizedImages>();
+    for (const item of oversizedImages) {
+      const key = `${item.collectionName}:${item.docId}`;
+      const arr = grouped.get(key) || [];
+      arr.push(item);
+      grouped.set(key, arr);
+    }
+
+    let processed = 0;
+    for (const items of grouped.values()) {
+      const first = items[0];
+      const patch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+      let hasChange = false;
+
+      for (const item of items) {
+        try {
+          const res = await ensureImageUrlWithinLimit(item.url, 38000, 560, 0.58);
+          if (res.url && res.afterBytes > 0 && res.afterBytes < item.bytes) {
+            patch[item.slot] = res.url;
+            totalSavedBytes += item.bytes - res.afterBytes;
+            compressedFiles += 1;
+            hasChange = true;
+          }
+        } catch (err) {
+          lastError = err;
+        } finally {
+          processed += 1;
+          setCompressProgress({ done: processed, total: oversizedImages.length });
+        }
+      }
+
+      if (!hasChange) continue;
+
+      try {
+        if (first.collectionName === 'expenses') {
+          await updateDoc(doc(db, 'expenses', first.docId), patch);
+        } else if (first.urgentRequest) {
+          try {
+            await updateDoc(doc(db, 'urgent_requests', first.docId), patch);
+          } catch {
+            await setDoc(
+              doc(db, 'urgent_requests', first.docId),
+              buildSanitizedUrgentRequestDoc(first.urgentRequest, {
+                receiptUrl:
+                  typeof patch.receiptUrl === 'string'
+                    ? patch.receiptUrl
+                    : first.urgentRequest.receiptUrl,
+                extraPhotoUrl:
+                  typeof patch.extraPhotoUrl === 'string'
+                    ? patch.extraPhotoUrl
+                    : first.urgentRequest.extraPhotoUrl,
+                status: first.urgentRequest.status || 'pending_review',
+                updatedAt: serverTimestamp(),
+              })
+            );
+          }
+        }
+      } catch (err) {
+        lastError = err;
+        logFirestoreError(
+          err,
+          OperationType.UPDATE,
+          `${first.collectionName}/${first.docId}`
+        );
+      }
+    }
+
+    setCompressingImages(false);
+    setCompressProgress(null);
+
+    if (compressedFiles > 0) {
+      toastSuccess(
+        `ปรับลดขนาดภาพบิลในฐานข้อมูลสำเร็จ ${compressedFiles} รูป`,
+        `ประหยัดพื้นที่รวม ${formatBytes(totalSavedBytes)} พร้อมนำเข้าบัญชีและส่งต่อได้ไม่มีสะดุด`
+      );
+    } else if (!lastError) {
+      toastSuccess(
+        'ภาพบิลทั้งหมดอยู่ในเกณฑ์ที่เหมาะสมแล้ว',
+        'ไม่พบไฟล์ภาพขนาดเกินเกณฑ์ที่ต้องลดขนาดเพิ่มเติม'
+      );
+    }
+
+    if (lastError && compressedFiles === 0) {
+      const friendly = formatFriendlyAccountingError(lastError, {
+        actionLabel: 'ปรับลดขนาดภาพบิลในฐานข้อมูล',
+        targetCollection: 'general',
+        failedStepLabel: 'บีบอัดและบันทึกภาพขนาดเล็กกลับเข้าฐานข้อมูล',
+      });
+      toastError(friendly.title, friendly.message);
+    }
+  };
 
   const handleSyncAllStaleStatuses = async () => {
     if (syncingAll || audit.matchedNeedsStatusSync.length === 0) return;
@@ -125,6 +260,19 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {oversizedImages.length > 0 && (
+            <button
+              type="button"
+              disabled={compressingImages}
+              onClick={() => void handleCompressOversizedImages()}
+              className="btn btn-sm btn-outline-success inline-flex items-center gap-1.5 text-xs fw-semibold bg-white"
+            >
+              <Minimize2 className={`w-3.5 h-3.5 ${compressingImages ? 'animate-pulse' : ''}`} />
+              {compressingImages && compressProgress
+                ? `กำลังบีบอัด (${compressProgress.done}/${compressProgress.total})...`
+                : `ลดขนาดภาพบิลในฐานข้อมูล (${oversizedImages.length} รูป)`}
+            </button>
+          )}
           {audit.matchedNeedsStatusSync.length > 0 && (
             <button
               type="button"
@@ -157,6 +305,32 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
           </button>
         </div>
       </div>
+
+      {/* Oversized database image alert strip */}
+      {oversizedImages.length > 0 && (
+        <div className="px-3.5 sm:px-4 py-2.5 bg-emerald-50/70 border-t border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div className="flex items-start sm:items-center gap-2 text-emerald-950">
+            <ImageIcon className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5 sm:mt-0" />
+            <span>
+              ตรวจพบภาพบิลขนาดใหญ่เกินเกณฑ์ในฐานข้อมูล{' '}
+              <strong className="font-mono-num">{oversizedImages.length} รูป</strong> (รวม{' '}
+              <strong className="font-mono-num">
+                {formatBytes(oversizedImages.reduce((s, x) => s + x.bytes, 0))}
+              </strong>
+              ) — แนะนำให้เข้ารหัสย่อขนาดให้ไม่เกิน ~38 KB เพื่อลดความเสี่ยงบันทึกไม่ผ่านและโหลดไวขึ้น
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={compressingImages}
+            onClick={() => void handleCompressOversizedImages()}
+            className="btn btn-sm btn-success text-[11px] py-1 px-2.5 shrink-0 inline-flex items-center gap-1 fw-semibold"
+          >
+            <Minimize2 className="w-3 h-3" />
+            {compressingImages ? 'กำลังบีบอัดทั้งหมด...' : 'ปรับลดขนาดภาพทั้งหมดทันที'}
+          </button>
+        </div>
+      )}
 
       {/* 4 Compact Status Cards */}
       <div className="p-3.5 sm:p-4 grid grid-cols-2 lg:grid-cols-4 gap-2.5 border-t border-slate-100 text-xs">

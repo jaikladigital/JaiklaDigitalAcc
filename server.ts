@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import { dispatchEmergencyLineNotification, EmergencyLinePayload } from './server/lineNotify.ts';
 import { extractReceiptFromImage, ReceiptExtractError } from './server/receiptExtract.ts';
 import { DbdLookupError, fetchCompanyFromDbd } from './server/dbdSync.ts';
+import { suggestVendorsWithGemini, VendorSuggestError, VendorSuggestInput } from './server/vendorSuggest.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -77,6 +78,23 @@ async function startServer() {
       res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'ไม่สามารถสแกนเอกสารได้',
+      });
+    }
+  });
+
+  app.post('/api/suggest-vendor', async (req, res) => {
+    const body = (req.body || {}) as VendorSuggestInput;
+    try {
+      const data = await suggestVendorsWithGemini(body);
+      res.json({ ok: true, data });
+    } catch (err) {
+      if (err instanceof VendorSuggestError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'ไม่สามารถแนะนำร้านค้าด้วย AI ได้ในขณะนี้',
       });
     }
   });

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import QRCode from 'qrcode';
 import Swal from 'sweetalert2';
@@ -23,7 +23,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { compressImageFileToLimit, db } from '../firebase';
+import { compressImageFileToLimit, db, ensureImageUrlWithinLimit } from '../firebase';
 import {
   COMPANY_BILLING_HEADER_TEXT,
   CompanyProfile,
@@ -49,6 +49,16 @@ import { FriendlyExpenseIconSVG } from './BrandAssets';
 import { BrandLockup } from './BrandLockup';
 import { DecorativeGraphicsLayer } from './DecorativeGraphicsLayer';
 import { ThaiDatePickerField } from './ThaiDatePickerField';
+import {
+  buildVendorCatalog,
+  rememberVendorEntry,
+} from '../utils/vendorMemory';
+import { VendorAutocompleteInput } from './VendorAutocompleteInput';
+import {
+  FIELD_ERROR_CLASS,
+  FieldErrorText,
+  scrollToFirstFieldError,
+} from './FieldValidationMessage';
 
 interface PublicUrgentExpenseViewProps {
   company: CompanyProfile;
@@ -221,6 +231,22 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
   const [lineQrDataUrl, setLineQrDataUrl] = useState<string>('');
   const [showQrPanel, setShowQrPanel] = useState<boolean>(false);
   const recheckCleanupRef = useRef<(() => void) | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+
+  const publicVendorCatalog = useMemo(
+    () => buildVendorCatalog({ includeLocalMemory: true }),
+    [submittedReceipt]
+  );
+
+  const clearFieldError = (fieldKey: string) => {
+    setFieldErrors((prev) => {
+      if (!prev[fieldKey]) return prev;
+      const next = { ...prev };
+      delete next[fieldKey];
+      return next;
+    });
+  };
 
   useEffect(() => {
     return () => {
@@ -263,7 +289,7 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
     if (!file) return;
     setProcessingTarget(target);
     try {
-      const compressed = await compressImageFileToLimit(file, 52000);
+      const compressed = await compressImageFileToLimit(file, 42000);
       if (target === 'receipt') {
         setReceiptUrl(compressed);
         toastSuccess('แนบรูปใบเสร็จเรียบร้อยแล้ว');
@@ -303,6 +329,7 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
     setLineLaunchStatus('idle');
     setShowQrPanel(false);
     setLineQrDataUrl('');
+    setFieldErrors({});
     if (recheckCleanupRef.current) {
       recheckCleanupRef.current();
       recheckCleanupRef.current = null;
@@ -330,61 +357,79 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
     const cleanLine = clampString(submitterLineId, 100);
     const cleanEmail = clampString(submitterEmail, 150);
     const cleanPhone = clampString(submitterPhone, 60);
-    const cleanProject = clampString(projectName || 'งานด่วนหน้างาน', FIELD_LIMITS.eventName);
+    const cleanProject = clampString(projectName.trim(), FIELD_LIMITS.eventName);
     const cleanDesc = clampString(description, FIELD_LIMITS.description);
 
-    if (!cleanName || !cleanDesc) {
-      toastError('กรุณากรอกชื่อผู้ส่งเรื่องและรายละเอียดค่าใช้จ่าย');
-      return;
+    const nextErrors: Record<string, string> = {};
+    if (!cleanName) {
+      nextErrors.payerName = 'กรุณากรอกชื่อ-นามสกุล ผู้เบิกจ่าย หรือชื่อบริษัท';
+    }
+    if (cleanPhone.length < 6 && !cleanLine && cleanEmail.length < 3) {
+      nextErrors.contact = 'กรุณากรอกเบอร์โทรศัพท์ติดต่อกลับ (หรือ LINE ID / อีเมลอย่างน้อย 1 ช่องทาง)';
+    }
+    if (!cleanProject) {
+      nextErrors.projectName = 'กรุณาระบุชื่องาน / โปรเจกต์ / Event หรือกดเลือกปุ่มแนะนำด้านล่าง';
+    }
+    if (!paymentDate || paymentDate.trim().length < 8) {
+      nextErrors.paymentDate = 'กรุณาระบุวันที่จ่ายเงินสด';
+    }
+    if (!cleanDesc) {
+      nextErrors.description = 'กรุณากรอกรายละเอียดค่าใช้จ่าย';
+    }
+    if (amount <= 0) {
+      nextErrors.amount = 'กรุณาระบุยอดเงินค่าใช้จ่ายมากกว่า 0 บาท';
     }
 
-    if (cleanPhone.length < 6 && !cleanLine && cleanEmail.length < 3) {
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      scrollToFirstFieldError(formRef.current);
       toastError(
-        'กรุณากรอกเบอร์โทรศัพท์ติดต่อกลับ (หรือช่องทางติดต่ออย่างน้อย 1 ช่องทาง)',
-        'แนะนำให้กรอกเบอร์โทรศัพท์เพื่อใช้โทรกลับหรือค้นหา LINE ได้ทันที'
+        'กรุณากรอกข้อมูลในช่องที่จำเป็นให้ครบถ้วน',
+        Object.values(nextErrors)[0]
       );
       return;
     }
-
-    if (amount <= 0) {
-      toastError('กรุณาระบุยอดเงินค่าใช้จ่ายมากกว่า 0 บาท');
-      return;
-    }
+    setFieldErrors({});
 
     setSubmitting(true);
     const requestId = `urg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const voucherNo = buildPublicVoucherNo();
 
-    const docPayload = {
-      voucherNo,
-      payerType,
-      payerName: cleanName,
-      submitterLineId: cleanLine,
-      submitterEmail: cleanEmail,
-      submitterPhone: cleanPhone,
-      projectName: cleanProject,
-      vendorName: clampString(vendorName, FIELD_LIMITS.companyName),
-      vendorTaxId: clampString(vendorTaxId, FIELD_LIMITS.taxId),
-      description: cleanDesc,
-      urgencyReason: clampString(urgencyReason, 500),
-      amount: Number(amount) || 0,
-      vatRate: Number(vatRate) || 0,
-      vatAmount,
-      vatTreatment: (Number(vatRate) > 0 && vatAmount > 0 ? 'deductible' : 'none') as
-        | 'deductible'
-        | 'none',
-      whtRate: Number(whtRate) || 0,
-      whtAmount,
-      netPaid,
-      paymentDate,
-      receiptUrl: receiptUrl.slice(0, 59500),
-      extraPhotoUrl: extraPhotoUrl.slice(0, 59500),
-      status: 'pending_review' as const,
-      lineNotifiedAt: new Date().toISOString(),
-      lineNotifyChannel: 'pending',
-    };
-
     try {
+      const [{ url: safeReceiptUrl }, { url: safeExtraPhotoUrl }] = await Promise.all([
+        ensureImageUrlWithinLimit(receiptUrl, 42000, 640, 0.64),
+        ensureImageUrlWithinLimit(extraPhotoUrl, 42000, 640, 0.64),
+      ]);
+
+      const docPayload = {
+        voucherNo,
+        payerType,
+        payerName: cleanName,
+        submitterLineId: cleanLine,
+        submitterEmail: cleanEmail,
+        submitterPhone: cleanPhone,
+        projectName: cleanProject,
+        vendorName: clampString(vendorName, FIELD_LIMITS.companyName),
+        vendorTaxId: clampString(vendorTaxId, FIELD_LIMITS.taxId),
+        description: cleanDesc,
+        urgencyReason: clampString(urgencyReason, 500),
+        amount: Number(amount) || 0,
+        vatRate: Number(vatRate) || 0,
+        vatAmount,
+        vatTreatment: (Number(vatRate) > 0 && vatAmount > 0 ? 'deductible' : 'none') as
+          | 'deductible'
+          | 'none',
+        whtRate: Number(whtRate) || 0,
+        whtAmount,
+        netPaid,
+        paymentDate,
+        receiptUrl: safeReceiptUrl,
+        extraPhotoUrl: safeExtraPhotoUrl,
+        status: 'pending_review' as const,
+        lineNotifiedAt: new Date().toISOString(),
+        lineNotifyChannel: 'pending',
+      };
+
       await setDoc(doc(db, 'urgent_requests', requestId), {
         ...docPayload,
         createdAt: serverTimestamp(),
@@ -395,6 +440,11 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
         id: requestId,
         ...docPayload,
       };
+
+      rememberVendorEntry({
+        name: docPayload.vendorName,
+        taxId: docPayload.vendorTaxId,
+      });
 
       try {
         window.localStorage.setItem(
@@ -873,7 +923,7 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
         </div>
 
         {/* Form Card */}
-        <form onSubmit={handleSubmit} className="figma-card p-5 sm:p-7 space-y-6">
+        <form ref={formRef} noValidate onSubmit={handleSubmit} className="figma-card p-5 sm:p-7 space-y-6">
           <div className="text-center space-y-2">
             <div className="inline-flex items-center justify-center gap-2 text-xs font-bold text-teal-800">
               <FriendlyExpenseIconSVG className="w-5 h-5" />
@@ -1078,7 +1128,7 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
-              <div>
+              <div data-field-error={fieldErrors.payerName ? 'true' : undefined}>
                 <label className="form-label mb-1.5 flex items-center gap-1.5 min-h-[22px]">
                   <span className="truncate">
                     {payerType === 'supplier' ? 'ชื่อซัพพลายเยอร์ / บริษัท *' : 'ชื่อ-นามสกุล ผู้เบิกจ่าย *'}
@@ -1086,26 +1136,34 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
                 </label>
                 <input
                   type="text"
-                  className="form-control"
+                  className={`form-control ${fieldErrors.payerName ? FIELD_ERROR_CLASS : ''}`}
                   required
                   value={payerName}
-                  onChange={(e) => setPayerName(e.target.value)}
+                  onChange={(e) => {
+                    clearFieldError('payerName');
+                    setPayerName(e.target.value);
+                  }}
                   placeholder="เช่น นายสมชาย ใจกล้า / บจก. เอวี"
                 />
+                <FieldErrorText message={fieldErrors.payerName} />
               </div>
 
-              <div>
+              <div data-field-error={fieldErrors.contact ? 'true' : undefined}>
                 <label className="form-label mb-1.5 flex items-center gap-1.5 min-h-[22px] whitespace-nowrap">
                   <Phone className="w-3.5 h-3.5 text-teal-700 shrink-0" />
                   <span>เบอร์โทรศัพท์ติดต่อกลับ (หลัก) *</span>
                 </label>
                 <input
                   type="tel"
-                  className="form-control font-mono-num"
+                  className={`form-control font-mono-num ${fieldErrors.contact ? FIELD_ERROR_CLASS : ''}`}
                   value={submitterPhone}
-                  onChange={(e) => setSubmitterPhone(e.target.value)}
+                  onChange={(e) => {
+                    clearFieldError('contact');
+                    setSubmitterPhone(e.target.value);
+                  }}
                   placeholder="เช่น 08x-xxx-xxxx"
                 />
+                <FieldErrorText message={fieldErrors.contact} />
               </div>
 
               <div>
@@ -1128,7 +1186,10 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
                   type="text"
                   className="form-control font-mono-num"
                   value={submitterLineId}
-                  onChange={(e) => setSubmitterLineId(e.target.value)}
+                  onChange={(e) => {
+                    clearFieldError('contact');
+                    setSubmitterLineId(e.target.value);
+                  }}
                   placeholder="เช่น somchai.jk (ข้ามได้)"
                 />
                 {showLineIdGuide && (
@@ -1155,7 +1216,10 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
                   type="email"
                   className="form-control"
                   value={submitterEmail}
-                  onChange={(e) => setSubmitterEmail(e.target.value)}
+                  onChange={(e) => {
+                    clearFieldError('contact');
+                    setSubmitterEmail(e.target.value);
+                  }}
                   placeholder="name@example.com"
                 />
               </div>
@@ -1169,7 +1233,10 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
             </div>
 
             <div className="row g-3">
-              <div className="col-12 col-lg-7">
+              <div
+                className="col-12 col-lg-7"
+                data-field-error={fieldErrors.projectName ? 'true' : undefined}
+              >
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <label className="form-label m-0">ชื่องาน / โปรเจกต์ / Event *</label>
                   {formMemory.lastProjectName && (
@@ -1182,10 +1249,13 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
                 <div className="relative">
                   <input
                     type="text"
-                    className="form-control pr-9"
+                    className={`form-control pr-9 ${fieldErrors.projectName ? FIELD_ERROR_CLASS : ''}`}
                     required
                     value={projectName}
-                    onChange={(e) => setProjectName(e.target.value)}
+                    onChange={(e) => {
+                      clearFieldError('projectName');
+                      setProjectName(e.target.value);
+                    }}
                     placeholder="เช่น กิจกรรมสำนักงาน / งานอีเวนต์ / ถ่ายทำโฆษณา"
                   />
                   {projectName && (
@@ -1199,12 +1269,16 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
                     </button>
                   )}
                 </div>
+                <FieldErrorText message={fieldErrors.projectName} />
                 <div className="flex flex-wrap gap-1.5 mt-1.5">
                   {projectSuggestions.map((item) => (
                     <button
                       key={item}
                       type="button"
-                      onClick={() => setProjectName(item)}
+                      onClick={() => {
+                        clearFieldError('projectName');
+                        setProjectName(item);
+                      }}
                       className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
                         projectName.trim() === item
                           ? 'bg-teal-700 text-white border-teal-700'
@@ -1217,35 +1291,38 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
                 </div>
               </div>
 
-              <div className="col-12 col-lg-5">
+              <div
+                className="col-12 col-lg-5"
+                data-field-error={fieldErrors.paymentDate ? 'true' : undefined}
+              >
                 <ThaiDatePickerField
                   label="วันที่จ่ายเงินสด (ว/ด/ป) *"
                   value={paymentDate}
-                  onChange={setPaymentDate}
+                  onChange={(nextIso) => {
+                    clearFieldError('paymentDate');
+                    setPaymentDate(nextIso);
+                  }}
+                  highlighted={Boolean(fieldErrors.paymentDate)}
                 />
+                <FieldErrorText message={fieldErrors.paymentDate} />
               </div>
 
               <div className="col-md-7">
                 <label className="form-label">ร้านค้า / ผู้รับเงินปลายทาง</label>
-                <div className="relative">
-                  <input
-                    type="text"
-                    className="form-control pr-9"
-                    value={vendorName}
-                    onChange={(e) => setVendorName(e.target.value)}
-                    placeholder="เช่น ร้านอุปกรณ์ไฟฟ้า / ปั๊มน้ำมัน / ค่าวิน"
-                  />
-                  {vendorName && (
-                    <button
-                      type="button"
-                      onClick={() => setVendorName('')}
-                      aria-label="ล้างชื่อร้านค้า"
-                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 bg-transparent border-0 cursor-pointer"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  )}
-                </div>
+                <VendorAutocompleteInput
+                  value={vendorName}
+                  onChange={setVendorName}
+                  onSelectVendor={(vendor) => {
+                    if (vendor.taxId && !vendorTaxId.trim()) {
+                      setVendorTaxId(vendor.taxId);
+                    }
+                  }}
+                  catalog={publicVendorCatalog}
+                  descriptionContext={description}
+                  amountContext={Number((taxBreakdown.amountBeforeVat + taxBreakdown.vatAmount).toFixed(2))}
+                  publicMode={true}
+                  placeholder="เช่น ร้านอุปกรณ์ไฟฟ้า / ปั๊มน้ำมัน / ค่าวิน"
+                />
               </div>
               <div className="col-md-5">
                 <label className="form-label">เลขผู้เสียภาษีร้านค้า (ถ้ามี)</label>
@@ -1258,7 +1335,10 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
                 />
               </div>
 
-              <div className="col-12">
+              <div
+                className="col-12"
+                data-field-error={fieldErrors.description ? 'true' : undefined}
+              >
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <label className="form-label m-0">รายละเอียดค่าใช้จ่าย *</label>
                   {formMemory.lastDescription && (
@@ -1271,10 +1351,13 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
                 <div className="relative">
                   <input
                     type="text"
-                    className="form-control pr-9"
+                    className={`form-control pr-9 ${fieldErrors.description ? FIELD_ERROR_CLASS : ''}`}
                     required
                     value={description}
-                    onChange={(e) => setDescription(e.target.value)}
+                    onChange={(e) => {
+                      clearFieldError('description');
+                      setDescription(e.target.value);
+                    }}
                     placeholder="เช่น ค่าชาร์จไฟฟ้ารถยนต์เดินทาง / ซื้อปลั๊กพ่วง / ค่าวิน"
                   />
                   {description && (
@@ -1288,12 +1371,16 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
                     </button>
                   )}
                 </div>
+                <FieldErrorText message={fieldErrors.description} />
                 <div className="flex flex-wrap gap-1.5 mt-1.5">
                   {descriptionSuggestions.map((item) => (
                     <button
                       key={item}
                       type="button"
-                      onClick={() => setDescription(item)}
+                      onClick={() => {
+                        clearFieldError('description');
+                        setDescription(item);
+                      }}
                       className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
                         description.trim() === item
                           ? 'bg-teal-700 text-white border-teal-700'
@@ -1350,7 +1437,7 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
                     </div>
                   </div>
 
-                  <div>
+                  <div data-field-error={fieldErrors.amount ? 'true' : undefined}>
                     <label className="form-label">
                       {amountMode === 'gross_total'
                         ? 'ยอดราคาจำนวนเต็มตามบิล / ที่จ่ายจริง (บาท) *'
@@ -1360,15 +1447,19 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
                       type="text"
                       inputMode="decimal"
                       required
-                      className="form-control font-mono-num fw-bold text-base"
+                      className={`form-control font-mono-num fw-bold text-base ${
+                        fieldErrors.amount ? FIELD_ERROR_CLASS : ''
+                      }`}
                       placeholder="0.00"
                       value={amountInput}
                       onChange={(e) => {
+                        clearFieldError('amount');
                         const { text, value } = sanitizeDecimalInput(e.target.value);
                         setAmountInput(text);
                         setRawAmountValue(value);
                       }}
                     />
+                    <FieldErrorText message={fieldErrors.amount} />
                   </div>
 
                   {amountMode === 'gross_total' ? (

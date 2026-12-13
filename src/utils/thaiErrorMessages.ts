@@ -11,13 +11,137 @@ export interface ExpenseRuleCheckResult {
   reason?: string;
 }
 
+const ALLOWED_EXPENSE_KEYS = new Set<string>([
+  'projectId',
+  'eventName',
+  'supplierId',
+  'supplierName',
+  'supplierTaxId',
+  'supplierAddress',
+  'payeeEntityType',
+  'whtFormType',
+  'whtIncomeCode',
+  'categoryId',
+  'categoryName',
+  'description',
+  'amount',
+  'vatRate',
+  'vatAmount',
+  'vatTreatment',
+  'preVatBaseAmount',
+  'nonDeductibleVatAmount',
+  'whtRate',
+  'whtAmount',
+  'netPaid',
+  'paymentDate',
+  'monthYear',
+  'receiptUrl',
+  'extraPhotoUrl',
+  'scanFileUrl',
+  'scanFileName',
+  'scanFileType',
+  'scanPageCount',
+  'scanFileSizeBytes',
+  'wht50TawiNo',
+  'wht50TawiIssued',
+  'incomeType50Tawi',
+  'isEmergencyCash',
+  'emergencyVoucherNo',
+  'payerType',
+  'payerName',
+  'payerPhone',
+  'urgencyReason',
+  'emergencyStatus',
+  'lineNotifiedAt',
+  'lineNotifyChannel',
+  'createdBy',
+  'teamUids',
+  'createdAt',
+  'updatedAt',
+]);
+
+const REQUIRED_EXPENSE_KEYS = [
+  'projectId',
+  'eventName',
+  'supplierName',
+  'description',
+  'amount',
+  'vatRate',
+  'vatAmount',
+  'whtRate',
+  'whtAmount',
+  'netPaid',
+  'paymentDate',
+  'monthYear',
+  'createdBy',
+  'teamUids',
+  'createdAt',
+  'updatedAt',
+];
+
+function checkOptStr(
+  payload: Record<string, unknown>,
+  key: string,
+  maxLen: number,
+  labelTh: string
+): string | null {
+  if (!(key in payload) || payload[key] === undefined) return null;
+  const val = payload[key];
+  if (typeof val !== 'string') {
+    return `ข้อมูลช่อง "${labelTh}" ต้องเป็นข้อความ`;
+  }
+  if (getUtf8ByteLength(val) > maxLen) {
+    return `ข้อความในช่อง "${labelTh}" ยาวเกินกำหนด (สูงสุด ${maxLen} ไบต์)`;
+  }
+  return null;
+}
+
 /**
  * Validates an outgoing `expenses` payload against Firestore rules invariants
- * before sending it to the server, returning plain Thai feedback if anything is invalid.
+ * before sending it to the server, returning plain Thai feedback naming the exact field if invalid.
  */
 export function validateExpensePayloadForRules(
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  options?: { isUpdate?: boolean }
 ): ExpenseRuleCheckResult {
+  const isUpdate = Boolean(options?.isUpdate);
+
+  // Check unexpected keys (`hasOnly`)
+  for (const key of Object.keys(payload)) {
+    if (!ALLOWED_EXPENSE_KEYS.has(key)) {
+      return {
+        ok: false,
+        reason: `พบข้อมูลส่วนเกินที่ไม่รองรับในโครงสร้างรายจ่าย (${key})`,
+      };
+    }
+  }
+
+  // Check required keys (`hasAll`) on create (or when full payload supplied)
+  if (!isUpdate) {
+    for (const reqKey of REQUIRED_EXPENSE_KEYS) {
+      if (!(reqKey in payload) || payload[reqKey] === undefined || payload[reqKey] === null) {
+        return {
+          ok: false,
+          reason: `ข้อมูลสำคัญหายไป (${reqKey}) กรุณาตรวจสอบแบบฟอร์มและลองใหม่อีกครั้ง`,
+        };
+      }
+    }
+  }
+
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    return {
+      ok: false,
+      reason: 'ยังไม่ได้เข้าสู่ระบบหรือเซสชันหมดอายุ กรุณาเข้าสู่ระบบด้วย Google ใหม่อีกครั้ง',
+    };
+  }
+  if (!currentUser.emailVerified) {
+    return {
+      ok: false,
+      reason: `บัญชี ${currentUser.email || ''} ยังไม่ได้ยืนยันอีเมล กรุณาเข้าสู่ระบบด้วย Google ใหม่อีกครั้ง`,
+    };
+  }
+
   const projectId = String(payload.projectId || '');
   if (!projectId || !/^[a-zA-Z0-9_-]{1,128}$/.test(projectId)) {
     return {
@@ -50,8 +174,75 @@ export function validateExpensePayloadForRules(
     };
   }
 
+  const optionalStringChecks: Array<[string, number, string]> = [
+    ['supplierId', 128, 'รหัสซัพพลายเยอร์'],
+    ['supplierTaxId', 30, 'เลขผู้เสียภาษีร้านค้า'],
+    ['supplierAddress', 600, 'ที่อยู่ร้านค้า'],
+    ['whtIncomeCode', 60, 'รหัสประเภทเงินได้ WHT'],
+    ['categoryId', 128, 'รหัสหมวดหมู่'],
+    ['categoryName', 150, 'ชื่อหมวดหมู่'],
+    ['scanFileUrl', 2000, 'ลิงก์ไฟล์สแกน'],
+    ['scanFileName', 250, 'ชื่อไฟล์สแกน'],
+    ['scanFileType', 100, 'ชนิดไฟล์สแกน'],
+    ['wht50TawiNo', 60, 'เลขที่ 50 ทวิ'],
+    ['incomeType50Tawi', 200, 'ประเภทเงินได้ 50 ทวิ'],
+    ['emergencyVoucherNo', 60, 'เลขที่ใบเบิกฉุกเฉิน'],
+    ['payerName', 250, 'ชื่อผู้สำรองจ่าย'],
+    ['payerPhone', 60, 'เบอร์โทรผู้สำรองจ่าย'],
+    ['urgencyReason', 500, 'เหตุผลความจำเป็นเร่งด่วน'],
+    ['lineNotifiedAt', 50, 'เวลาที่แจ้งเตือน LINE'],
+    ['lineNotifyChannel', 50, 'ช่องทางแจ้งเตือน LINE'],
+  ];
+
+  for (const [key, maxLen, labelTh] of optionalStringChecks) {
+    const errMsg = checkOptStr(payload, key, maxLen, labelTh);
+    if (errMsg) return { ok: false, reason: errMsg };
+  }
+
+  if (
+    'payeeEntityType' in payload &&
+    payload.payeeEntityType !== undefined &&
+    payload.payeeEntityType !== 'corporate' &&
+    payload.payeeEntityType !== 'individual'
+  ) {
+    return { ok: false, reason: 'ประเภทผู้รับเงิน (นิติบุคคล/บุคคลธรรมดา) ไม่ถูกต้อง' };
+  }
+
+  if (
+    'whtFormType' in payload &&
+    payload.whtFormType !== undefined &&
+    !['PND3', 'PND53', 'PND1', 'NONE'].includes(String(payload.whtFormType))
+  ) {
+    return { ok: false, reason: 'ประเภทแบบยื่นภาษีหัก ณ ที่จ่ายไม่ถูกต้อง' };
+  }
+
+  if (
+    'vatTreatment' in payload &&
+    payload.vatTreatment !== undefined &&
+    !['none', 'deductible', 'non_deductible'].includes(String(payload.vatTreatment))
+  ) {
+    return { ok: false, reason: 'สิทธิ์การเคลม VAT ซื้อไม่ถูกต้อง' };
+  }
+
+  if (
+    'payerType' in payload &&
+    payload.payerType !== undefined &&
+    payload.payerType !== 'employee' &&
+    payload.payerType !== 'supplier'
+  ) {
+    return { ok: false, reason: 'ประเภทผู้สำรองจ่ายไม่ถูกต้อง' };
+  }
+
+  if (
+    'emergencyStatus' in payload &&
+    payload.emergencyStatus !== undefined &&
+    !['pending_reimburse', 'approved', 'reimbursed'].includes(String(payload.emergencyStatus))
+  ) {
+    return { ok: false, reason: 'สถานะเบิกคืนเงินสดฉุกเฉินไม่ถูกต้อง' };
+  }
+
   const paymentDate = String(payload.paymentDate || '');
-  if (getUtf8ByteLength(paymentDate) < 8 || getUtf8ByteLength(paymentDate) > 30) {
+  if (paymentDate.length < 8 || getUtf8ByteLength(paymentDate) > 30) {
     return {
       ok: false,
       reason: 'รูปแบบวันที่จ่ายเงินไม่ถูกต้อง กรุณาเลือกวัน/เดือน/ปีใหม่อีกครั้ง',
@@ -108,17 +299,27 @@ export function validateExpensePayloadForRules(
   if (getUtf8ByteLength(receiptUrl) > 60000 || getUtf8ByteLength(extraPhotoUrl) > 60000) {
     return {
       ok: false,
-      reason: 'ขนาดไฟล์รูปภาพใบเสร็จที่แนบมาใหญ่เกินขีดจำกัดของเอกสาร กรุณาลดขนาดหรืออัปโหลดรูปใหม่อีกครั้ง',
+      reason:
+        'ขนาดรูปภาพใบเสร็จหรือภาพหน้างานยังใหญ่เกิน 60 KB ระบบกำลังปรับขนาดรูปให้อัตโนมัติไม่สำเร็จ กรุณาลองอัปโหลดหรือบีบอัดรูปอีกครั้ง',
     };
   }
 
-  const teamUids = Array.isArray(payload.teamUids) ? payload.teamUids : [];
   const createdBy = String(payload.createdBy || '');
+  if (!isUpdate) {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(createdBy) || createdBy !== currentUser.uid) {
+      return {
+        ok: false,
+        reason: 'รหัสผู้บันทึกข้อมูลไม่ตรงกับบัญชีที่เข้าสู่ระบบ กรุณารีเฟรชหน้าเว็บหรือเข้าสู่ระบบใหม่',
+      };
+    }
+  }
+
+  const teamUids = Array.isArray(payload.teamUids) ? payload.teamUids : [];
   if (
     teamUids.length < 1 ||
     teamUids.length > 30 ||
     typeof teamUids[0] !== 'string' ||
-    (createdBy && !teamUids.includes(createdBy))
+    !teamUids.includes(currentUser.uid)
   ) {
     return {
       ok: false,
@@ -140,6 +341,7 @@ export function formatFriendlyAccountingError(
     targetCollection?: 'expenses' | 'urgent_requests' | 'projects' | 'general';
     projectExistsInDb?: boolean;
     alreadySavedExpenseId?: string;
+    failedStepLabel?: string;
   }
 ): FriendlyErrorResult {
   const raw = error instanceof Error ? error.message : String(error || '');
@@ -150,6 +352,7 @@ export function formatFriendlyAccountingError(
   const { databaseId } = getFirebaseTargetInfo();
 
   const title = `${context.actionLabel}ไม่สำเร็จ`;
+  const stepNote = context.failedStepLabel ? ` (ขั้นตอน: ${context.failedStepLabel})` : '';
 
   if (!currentUser) {
     return {
@@ -180,7 +383,7 @@ export function formatFriendlyAccountingError(
       return {
         title,
         message:
-          'รายการรายจ่ายถูกบันทึกลงบัญชีเรียบร้อยแล้ว แต่ระบบไม่สามารถอัปเดตสถานะในกล่องคำขอเบิกด่วนให้ตรงกันได้ กรุณากดปุ่ม "ซิงก์สถานะ" หรือลองแก้ไขสถานะอีกครั้งเพื่อไม่ให้เกิดรายการซ้ำ',
+          'รายการรายจ่ายถูกบันทึกลงบัญชีเรียบร้อยแล้ว แต่ระบบไม่สามารถอัปเดตสถานะในกล่องคำขอเบิกด่วนให้ตรงกันได้ กรุณากดปุ่ม "ซิงก์สถานะที่ตกค้าง" เพื่ออัปเดตป้ายสถานะให้ตรงกัน',
       };
     }
 
@@ -188,7 +391,7 @@ export function formatFriendlyAccountingError(
       return {
         title,
         message:
-          'ไม่พบโปรเจกต์ปลายทางที่เลือกอยู่ในฐานข้อมูล (อาจถูกลบหรือยังสร้างไม่เสร็จ) กรุณาเลือกโปรเจกต์ใหม่ หรือกด "ตั้งค่าโปรเจกต์กลางบริษัท" ก่อนบันทึกอีกครั้ง',
+          'ไม่พบโปรเจกต์ปลายทางที่เลือกอยู่ในฐานข้อมูลจริง (อาจถูกลบหรือยังสร้างไม่เสร็จ) กรุณาเลือกโปรเจกต์ใหม่ หรือกด "ตั้งค่าโปรเจกต์กลางบริษัท" ก่อนบันทึกอีกครั้ง',
       };
     }
 
@@ -196,7 +399,7 @@ export function formatFriendlyAccountingError(
       return {
         title,
         message:
-          'ฐานข้อมูลปฏิเสธการบันทึกรายจ่ายเนื่องจากข้อมูลบางช่องไม่ผ่านเงื่อนไขตรวจสอบ (เช่น ไม่พบโปรเจกต์ปลายทาง ข้อความหรือรูปภาพเกินขนาดที่กำหนด หรือบัญชีที่เข้าสู่ระบบไม่มีสิทธิ์เขียนลงฐานข้อมูลชุดนี้)',
+          `ฐานข้อมูล (${databaseId}) ปฏิเสธการบันทึกรายจ่าย${stepNote} สำหรับบัญชี ${email || currentUser.uid} — กรุณาตรวจสอบว่าโปรเจกต์ปลายทางยังมีอยู่ในระบบ รูปภาพบิลไม่ใหญ่เกิน 60 KB และลองกดบันทึกใหม่อีกครั้ง`,
       };
     }
 
@@ -204,16 +407,14 @@ export function formatFriendlyAccountingError(
       return {
         title,
         message:
-          'ไม่สามารถอัปเดตสถานะคำขอเบิกด่วนได้ เนื่องจากข้อมูลเดิมของคำขอไม่ครบตามเกณฑ์ตรวจสอบ หรือบัญชีนี้ไม่มีสิทธิ์แก้ไขในฐานข้อมูลชุดปัจจุบัน (' +
-          (databaseId || '(default)') +
-          ')',
+          `ไม่สามารถอัปเดตคำขอเบิกด่วนได้${stepNote} สำหรับบัญชี ${email || currentUser.uid} บนฐานข้อมูล ${databaseId || '(default)'} กรุณาลองรีเฟรชหน้าเว็บหรือตรวจสอบว่าคำขอยังไม่ถูกลบ`,
       };
     }
 
     return {
       title,
       message:
-        'ระบบไม่ได้รับอนุญาตให้บันทึกข้อมูลรายการนี้ กรุณาตรวจสอบว่าเข้าสู่ระบบด้วยบัญชีผู้ดูแลระบบถูกต้อง และข้อมูลโปรเจกต์หรือช่องข้อความทั้งหมดครบถ้วนสมบรูณ์',
+        `ระบบไม่ได้รับอนุญาตให้บันทึกข้อมูลรายการนี้${stepNote} (บัญชี: ${email || currentUser.uid}) กรุณารีเฟรชหน้าเว็บหรือเข้าสู่ระบบใหม่อีกครั้ง`,
     };
   }
 
@@ -246,7 +447,7 @@ export function formatFriendlyAccountingError(
   return {
     title,
     message: raw
-      ? `เกิดข้อผิดพลาดระหว่างบันทึกข้อมูล: ${raw}`
+      ? `เกิดข้อผิดพลาดระหว่างบันทึกข้อมูล${stepNote}: ${raw}`
       : 'เกิดข้อผิดพลาดที่ไม่คาดคิด กรุณาลองใหม่อีกครั้ง',
   };
 }

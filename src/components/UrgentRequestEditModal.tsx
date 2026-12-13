@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import {
   AlertCircle,
@@ -22,7 +22,13 @@ import {
   X,
   ZoomIn,
 } from 'lucide-react';
-import { db, logFirestoreError, OperationType, uploadAssetFile } from '../firebase';
+import {
+  db,
+  ensureImageUrlWithinLimit,
+  logFirestoreError,
+  OperationType,
+  uploadAssetFile,
+} from '../firebase';
 import {
   clampString,
   EmergencyPayerType,
@@ -52,9 +58,16 @@ import {
   hasBrokenExpenseLink,
 } from '../utils/urgentReconciliation';
 import { formatFriendlyAccountingError } from '../utils/thaiErrorMessages';
+import { buildVendorCatalog, rememberVendorEntry } from '../utils/vendorMemory';
 import { closeSwal, showUploadLoading, toastError, toastSuccess } from '../utils/swal';
+import {
+  FIELD_ERROR_CLASS,
+  FieldErrorText,
+  scrollToFirstFieldError,
+} from './FieldValidationMessage';
 import { ModalPortal } from './ModalPortal';
 import { ThaiDatePickerField } from './ThaiDatePickerField';
+import { VendorAutocompleteInput } from './VendorAutocompleteInput';
 
 interface UrgentRequestEditModalProps {
   request: UrgentExpenseRequest;
@@ -160,6 +173,20 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
     request.receiptUrl ? 'receipt' : request.extraPhotoUrl ? 'extra' : 'receipt'
   );
   const [saving, setSaving] = useState(false);
+  const formRef = useRef<HTMLFormElement>(null);
+  const [fieldErrors, setFieldErrors] = useState<{
+    payerName?: string;
+    contact?: string;
+    projectName?: string;
+    paymentDate?: string;
+    description?: string;
+    amount?: string;
+  }>({});
+
+  const vendorCatalog = useMemo(
+    () => buildVendorCatalog({ suppliers, expenses }),
+    [suppliers, expenses]
+  );
 
   const calculated = useMemo(
     () =>
@@ -247,7 +274,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
         `urgent_requests/${request.voucherNo}/${targetField}_${Date.now()}_${file.name}`,
         file
       );
-      const safeUrl = clampString(uploadedUrl, 59500);
+      const { url: safeUrl } = await ensureImageUrlWithinLimit(uploadedUrl, 42000, 640, 0.64);
       if (targetField === 'receiptUrl') {
         setReceiptUrl(safeUrl);
         setActivePhotoTab('receipt');
@@ -326,37 +353,37 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
     const cleanUrgencyReason = clampString(urgencyReason, 500);
     const cleanReviewNotes = clampString(reviewNotes, 500);
     const cleanPaymentDate = clampString(paymentDate, 30);
-    const cleanReceiptUrl = clampString(receiptUrl, 59500);
-    const cleanExtraPhotoUrl = clampString(extraPhotoUrl, 59500);
+
+    const validationErrors: {
+      payerName?: string;
+      contact?: string;
+      projectName?: string;
+      paymentDate?: string;
+      description?: string;
+      amount?: string;
+    } = {};
 
     if (!cleanPayerName) {
-      toastError('กรุณากรอกชื่อผู้ส่งเรื่อง / ผู้สำรองจ่าย');
-      return;
+      validationErrors.payerName = 'กรุณากรอกชื่อผู้ส่งเรื่อง / ผู้สำรองจ่าย';
     }
 
     const hasValidContact =
       cleanLineId.length >= 1 || cleanEmail.length >= 3 || cleanPhone.length >= 6;
     if (!hasValidContact) {
-      toastError(
-        'กรุณาระบุช่องทางติดต่อกลับอย่างน้อย 1 ช่องทาง',
-        'เบอร์โทรอย่างน้อย 6 หลัก, LINE ID อย่างน้อย 1 ตัวอักษร หรืออีเมลอย่างน้อย 3 ตัวอักษร'
-      );
-      return;
+      validationErrors.contact =
+        'กรุณาระบุช่องทางติดต่อกลับอย่างน้อย 1 ช่องทาง (เบอร์โทร ≥ 6 หลัก, LINE ID หรืออีเมล)';
     }
 
     if (!cleanProjectName) {
-      toastError('กรุณากรอกชื่องาน / โปรเจกต์ / Event');
-      return;
-    }
-
-    if (!cleanDescription) {
-      toastError('กรุณากรอกรายละเอียดค่าใช้จ่าย');
-      return;
+      validationErrors.projectName = 'กรุณากรอกชื่องาน / โปรเจกต์ / Event';
     }
 
     if (cleanPaymentDate.length < 8) {
-      toastError('วันที่จ่ายเงินสดไม่ถูกต้อง กรุณาเลือก ว/ด/ป ใหม่');
-      return;
+      validationErrors.paymentDate = 'วันที่จ่ายเงินสดไม่ถูกต้อง กรุณาเลือก ว/ด/ป';
+    }
+
+    if (!cleanDescription) {
+      validationErrors.description = 'กรุณากรอกรายละเอียดค่าใช้จ่าย';
     }
 
     if (
@@ -367,9 +394,20 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
       calculated.netPaid < 0 ||
       calculated.netPaid > 50000000
     ) {
-      toastError('กรุณาระบุจำนวนเงินให้ถูกต้อง (มากกว่า 0 และไม่เกิน 50,000,000 บาท)');
+      validationErrors.amount =
+        'กรุณาระบุจำนวนเงินให้ถูกต้อง (มากกว่า 0 และไม่เกิน 50,000,000 บาท)';
+    }
+
+    if (Object.keys(validationErrors).length > 0) {
+      setFieldErrors(validationErrors);
+      scrollToFirstFieldError(formRef.current);
+      toastError(
+        'กรุณากรอกข้อมูลในช่องที่แจ้งเตือนสีแดงให้ครบถ้วน',
+        Object.values(validationErrors)[0]
+      );
       return;
     }
+    setFieldErrors({});
 
     const safeVatRate =
       vatTreatment === 'none' ? 0 : Math.min(30, Math.max(0, Number(vatRate) || 0));
@@ -377,35 +415,44 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
     const resolvedTreatment: VatTreatment =
       safeVatRate <= 0 || calculated.vatAmount <= 0 ? 'none' : vatTreatment;
 
-    const nextStatus: UrgentRequestStatus = isAlreadyImported ? 'imported' : status;
-    const editableFields = {
-      payerType,
-      payerName: cleanPayerName,
-      submitterPhone: cleanPhone,
-      submitterLineId: cleanLineId,
-      submitterEmail: cleanEmail,
-      projectName: cleanProjectName,
-      vendorName: cleanVendorName,
-      vendorTaxId: cleanVendorTaxId,
-      description: cleanDescription,
-      urgencyReason: cleanUrgencyReason,
-      reviewNotes: cleanReviewNotes,
-      receiptUrl: clampString(cleanReceiptUrl, 58000),
-      extraPhotoUrl: clampString(cleanExtraPhotoUrl, 58000),
-      amount: calculated.amountBeforeVat,
-      vatRate: safeVatRate,
-      vatAmount: calculated.vatAmount,
-      vatTreatment: resolvedTreatment,
-      whtRate: safeWhtRate,
-      whtAmount: calculated.whtAmount,
-      netPaid: calculated.netPaid,
-      paymentDate: cleanPaymentDate,
-      status: nextStatus,
-      ...(linkedExpenseId ? { importedExpenseId: linkedExpenseId } : {}),
-    };
-
     setSaving(true);
     try {
+      const [receiptRes, extraRes] = await Promise.all([
+        ensureImageUrlWithinLimit(receiptUrl, 42000, 640, 0.64),
+        ensureImageUrlWithinLimit(extraPhotoUrl, 42000, 640, 0.64),
+      ]);
+      const safeReceiptUrl = receiptRes.url;
+      const safeExtraPhotoUrl = extraRes.url;
+      if (receiptRes.reencoded) setReceiptUrl(safeReceiptUrl);
+      if (extraRes.reencoded) setExtraPhotoUrl(safeExtraPhotoUrl);
+
+      const nextStatus: UrgentRequestStatus = isAlreadyImported ? 'imported' : status;
+      const editableFields = {
+        payerType,
+        payerName: cleanPayerName,
+        submitterPhone: cleanPhone,
+        submitterLineId: cleanLineId,
+        submitterEmail: cleanEmail,
+        projectName: cleanProjectName,
+        vendorName: cleanVendorName,
+        vendorTaxId: cleanVendorTaxId,
+        description: cleanDescription,
+        urgencyReason: cleanUrgencyReason,
+        reviewNotes: cleanReviewNotes,
+        receiptUrl: safeReceiptUrl,
+        extraPhotoUrl: safeExtraPhotoUrl,
+        amount: calculated.amountBeforeVat,
+        vatRate: safeVatRate,
+        vatAmount: calculated.vatAmount,
+        vatTreatment: resolvedTreatment,
+        whtRate: safeWhtRate,
+        whtAmount: calculated.whtAmount,
+        netPaid: calculated.netPaid,
+        paymentDate: cleanPaymentDate,
+        status: nextStatus,
+        ...(linkedExpenseId ? { importedExpenseId: linkedExpenseId } : {}),
+      };
+
       try {
         await updateDoc(doc(db, 'urgent_requests', request.id), {
           ...editableFields,
@@ -423,14 +470,19 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
       if (isAlreadyImported && linkedExpenseId && syncPhotosToImported) {
         try {
           await updateDoc(doc(db, 'expenses', linkedExpenseId), {
-            receiptUrl: clampString(cleanReceiptUrl, 58000),
-            extraPhotoUrl: clampString(cleanExtraPhotoUrl, 58000),
+            receiptUrl: safeReceiptUrl,
+            extraPhotoUrl: safeExtraPhotoUrl,
             updatedAt: serverTimestamp(),
           });
         } catch {
           // Ignore sync failure if linked expense was removed or already locked
         }
       }
+
+      rememberVendorEntry({
+        name: cleanVendorName,
+        taxId: cleanVendorTaxId,
+      });
 
       const updatedRequest: UrgentExpenseRequest = {
         ...request,
@@ -445,8 +497,8 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
         description: cleanDescription,
         urgencyReason: cleanUrgencyReason,
         reviewNotes: cleanReviewNotes,
-        receiptUrl: clampString(cleanReceiptUrl, 58000),
-        extraPhotoUrl: clampString(cleanExtraPhotoUrl, 58000),
+        receiptUrl: safeReceiptUrl,
+        extraPhotoUrl: safeExtraPhotoUrl,
         amount: calculated.amountBeforeVat,
         vatRate: safeVatRate,
         vatAmount: calculated.vatAmount,
@@ -525,6 +577,8 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
         {/* Scrollable Middle Body */}
         <form
           id="urgent-request-edit-form"
+          ref={formRef}
+          noValidate
           onSubmit={(e) => {
             e.preventDefault();
             void persistEdits(false);
@@ -772,30 +826,38 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                 </div>
 
                 <div className="row g-2">
-                  <div className="col-sm-6">
+                  <div className="col-sm-6" data-field-error={fieldErrors.payerName ? 'true' : undefined}>
                     <label className="form-label text-xs mb-1">
                       {payerType === 'supplier' ? 'ชื่อซัพพลายเยอร์ / บริษัท *' : 'ชื่อ-นามสกุล ผู้ส่งเรื่อง *'}
                     </label>
                     <input
                       type="text"
-                      className="form-control form-control-sm text-sm"
+                      className={`form-control form-control-sm text-sm ${fieldErrors.payerName ? FIELD_ERROR_CLASS : ''}`}
                       required
                       value={payerName}
-                      onChange={(e) => setPayerName(e.target.value)}
+                      onChange={(e) => {
+                        setPayerName(e.target.value);
+                        setFieldErrors((prev) => ({ ...prev, payerName: undefined }));
+                      }}
                     />
+                    <FieldErrorText message={fieldErrors.payerName} />
                   </div>
-                  <div className="col-sm-6">
+                  <div className="col-sm-6" data-field-error={fieldErrors.contact ? 'true' : undefined}>
                     <label className="form-label text-xs mb-1 inline-flex items-center gap-1">
                       <Phone className="w-3 h-3 text-blue-700" />
                       เบอร์โทรติดต่อกลับ
                     </label>
                     <input
                       type="text"
-                      className="form-control form-control-sm font-mono-num text-sm"
+                      className={`form-control form-control-sm font-mono-num text-sm ${fieldErrors.contact ? FIELD_ERROR_CLASS : ''}`}
                       value={submitterPhone}
-                      onChange={(e) => setSubmitterPhone(e.target.value)}
+                      onChange={(e) => {
+                        setSubmitterPhone(e.target.value);
+                        setFieldErrors((prev) => ({ ...prev, contact: undefined }));
+                      }}
                       placeholder="08x-xxx-xxxx"
                     />
+                    <FieldErrorText message={fieldErrors.contact} />
                   </div>
                   <div className="col-sm-6">
                     <label className="form-label text-xs mb-1 inline-flex items-center gap-1">
@@ -804,9 +866,12 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                     </label>
                     <input
                       type="text"
-                      className="form-control form-control-sm font-mono-num text-sm"
+                      className={`form-control form-control-sm font-mono-num text-sm ${fieldErrors.contact ? FIELD_ERROR_CLASS : ''}`}
                       value={submitterLineId}
-                      onChange={(e) => setSubmitterLineId(e.target.value)}
+                      onChange={(e) => {
+                        setSubmitterLineId(e.target.value);
+                        setFieldErrors((prev) => ({ ...prev, contact: undefined }));
+                      }}
                     />
                   </div>
                   <div className="col-sm-6">
@@ -816,9 +881,12 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                     </label>
                     <input
                       type="email"
-                      className="form-control form-control-sm text-sm"
+                      className={`form-control form-control-sm text-sm ${fieldErrors.contact ? FIELD_ERROR_CLASS : ''}`}
                       value={submitterEmail}
-                      onChange={(e) => setSubmitterEmail(e.target.value)}
+                      onChange={(e) => {
+                        setSubmitterEmail(e.target.value);
+                        setFieldErrors((prev) => ({ ...prev, contact: undefined }));
+                      }}
                     />
                   </div>
                 </div>
@@ -831,22 +899,29 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                 </div>
 
                 <div className="row g-2">
-                  <div className="col-12">
+                  <div className="col-12" data-field-error={fieldErrors.projectName ? 'true' : undefined}>
                     <label className="form-label text-xs mb-1">ชื่องาน / โปรเจกต์ / Event *</label>
                     <input
                       type="text"
-                      className="form-control form-control-sm text-sm"
+                      className={`form-control form-control-sm text-sm ${fieldErrors.projectName ? FIELD_ERROR_CLASS : ''}`}
                       required
                       value={projectName}
-                      onChange={(e) => setProjectName(e.target.value)}
+                      onChange={(e) => {
+                        setProjectName(e.target.value);
+                        setFieldErrors((prev) => ({ ...prev, projectName: undefined }));
+                      }}
                     />
+                    <FieldErrorText message={fieldErrors.projectName} />
                     {projects.length > 0 && (
                       <div className="flex flex-wrap gap-1 mt-1.5">
                         {projects.slice(0, 5).map((p) => (
                           <button
                             key={p.id}
                             type="button"
-                            onClick={() => setProjectName(p.eventName)}
+                            onClick={() => {
+                              setProjectName(p.eventName);
+                              setFieldErrors((prev) => ({ ...prev, projectName: undefined }));
+                            }}
                             className={`px-2 py-0.5 rounded border text-[11px] font-medium cursor-pointer transition-colors ${
                               projectName.trim() === p.eventName
                                 ? 'bg-teal-700 text-white border-teal-700'
@@ -860,12 +935,17 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                     )}
                   </div>
 
-                  <div className="col-12">
+                  <div className="col-12" data-field-error={fieldErrors.paymentDate ? 'true' : undefined}>
                     <ThaiDatePickerField
                       label="วันที่จ่ายเงินสด (ว/ด/ป) *"
                       value={paymentDate}
-                      onChange={setPaymentDate}
+                      onChange={(next) => {
+                        setPaymentDate(next);
+                        setFieldErrors((prev) => ({ ...prev, paymentDate: undefined }));
+                      }}
+                      highlighted={Boolean(fieldErrors.paymentDate)}
                     />
+                    <FieldErrorText message={fieldErrors.paymentDate} />
                   </div>
 
                   {suppliers.length > 0 && (
@@ -891,12 +971,18 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                   )}
 
                   <div className="col-md-7">
-                    <label className="form-label text-xs mb-1">ร้านค้า / ผู้รับเงินปลายทาง</label>
-                    <input
-                      type="text"
-                      className="form-control form-control-sm text-sm"
+                    <label className="form-label text-xs mb-1">ร้านค้า / ผู้รับเงินปลายทาง (จดจำและแนะนำด้วย AI)</label>
+                    <VendorAutocompleteInput
                       value={vendorName}
-                      onChange={(e) => setVendorName(e.target.value)}
+                      onChange={setVendorName}
+                      onSelectVendor={(vendor) => {
+                        setVendorName(vendor.name);
+                        if (vendor.taxId) setVendorTaxId(vendor.taxId);
+                      }}
+                      catalog={vendorCatalog}
+                      descriptionContext={description}
+                      amountContext={calculated.netPaid}
+                      className="form-control form-control-sm text-sm"
                       placeholder="เช่น Elexa / ปั๊มน้ำมัน / ร้านวัสดุก่อสร้าง"
                     />
                   </div>
@@ -911,15 +997,19 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                     />
                   </div>
 
-                  <div className="col-12">
+                  <div className="col-12" data-field-error={fieldErrors.description ? 'true' : undefined}>
                     <label className="form-label text-xs mb-1">รายละเอียดค่าใช้จ่าย *</label>
                     <input
                       type="text"
-                      className="form-control form-control-sm text-sm"
+                      className={`form-control form-control-sm text-sm ${fieldErrors.description ? FIELD_ERROR_CLASS : ''}`}
                       required
                       value={description}
-                      onChange={(e) => setDescription(e.target.value)}
+                      onChange={(e) => {
+                        setDescription(e.target.value);
+                        setFieldErrors((prev) => ({ ...prev, description: undefined }));
+                      }}
                     />
+                    <FieldErrorText message={fieldErrors.description} />
                   </div>
 
                   <div className="col-12">
@@ -969,7 +1059,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                 </div>
 
                 <div className="row g-2">
-                  <div className="col-sm-6">
+                  <div className="col-sm-6" data-field-error={fieldErrors.amount ? 'true' : undefined}>
                     <label className="form-label text-xs mb-1">
                       {amountMode === 'gross_total'
                         ? 'ยอดราคาเต็มตามบิล (บาท) *'
@@ -979,15 +1069,19 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                       type="text"
                       inputMode="decimal"
                       required
-                      className="form-control form-control-sm font-mono-num fw-bold text-sm"
+                      className={`form-control form-control-sm font-mono-num fw-bold text-sm ${
+                        fieldErrors.amount ? FIELD_ERROR_CLASS : ''
+                      }`}
                       placeholder="0.00"
                       value={amountInput}
                       onChange={(e) => {
                         const { text, value } = sanitizeDecimalInput(e.target.value);
                         setAmountInput(text);
                         setRawAmountValue(value);
+                        setFieldErrors((prev) => ({ ...prev, amount: undefined }));
                       }}
                     />
+                    <FieldErrorText message={fieldErrors.amount} />
                   </div>
                   <div className="col-6 col-sm-3">
                     <label className="form-label text-xs mb-1">VAT (%)</label>

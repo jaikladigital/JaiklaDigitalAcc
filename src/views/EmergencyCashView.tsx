@@ -1,10 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   addDoc,
   collection,
   deleteDoc,
   doc,
-  getDoc,
+  getDocFromServer,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -39,6 +39,7 @@ import {
 import {
   auth,
   db,
+  ensureImageUrlWithinLimit,
   logFirestoreError,
   OperationType,
   uploadAssetFile,
@@ -113,6 +114,16 @@ import {
   getEffectiveUrgentRequestStatus,
   hasBrokenExpenseLink,
 } from '../utils/urgentReconciliation';
+import {
+  buildVendorCatalog,
+  rememberVendorEntry,
+} from '../utils/vendorMemory';
+import { VendorAutocompleteInput } from '../components/VendorAutocompleteInput';
+import {
+  FIELD_ERROR_CLASS,
+  FieldErrorText,
+  scrollToFirstFieldError,
+} from '../components/FieldValidationMessage';
 
 interface EmergencyCashViewProps {
   expenses: Expense[];
@@ -228,6 +239,22 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
   const [amountMode, setAmountMode] = useState<'before_vat' | 'gross_total'>('gross_total');
   const [vatTreatment, setVatTreatment] = useState<VatTreatment>('none');
   const [grossIncludesWhtDeduction, setGrossIncludesWhtDeduction] = useState<boolean>(false);
+  const formRef = useRef<HTMLFormElement>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+
+  const vendorCatalog = useMemo(
+    () => buildVendorCatalog({ suppliers, expenses, urgentRequests }),
+    [suppliers, expenses, urgentRequests]
+  );
+
+  const clearFieldError = (fieldKey: string) => {
+    setFieldErrors((prev) => {
+      if (!prev[fieldKey]) return prev;
+      const next = { ...prev };
+      delete next[fieldKey];
+      return next;
+    });
+  };
 
   const emergencyExpenses = useMemo(
     () => expenses.filter((e) => Boolean(e.isEmergencyCash)),
@@ -392,6 +419,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
     setVatTreatment('none');
     setVatNonDeductible(false);
     setGrossIncludesWhtDeduction(false);
+    setFieldErrors({});
     setShowModal(true);
   };
 
@@ -436,6 +464,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
     setOcrStatus('idle');
     setOcrNote('');
     setOcrUnreadableFields([]);
+    setFieldErrors({});
     setShowModal(true);
   };
 
@@ -605,13 +634,15 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         setOcrStatus('scanning');
         setOcrNote('กำลังอ่านข้อความและยอดเงินจากรูปใบเสร็จด้วย AI...');
         const [url, ocrRes] = await Promise.all([urlPromise, scanReceiptFile(file)]);
-        setForm((prev) => ({ ...prev, receiptUrl: clampString(url, 59500) }));
+        const { url: safeReceiptUrl } = await ensureImageUrlWithinLimit(url, 42000, 640, 0.64);
+        setForm((prev) => ({ ...prev, receiptUrl: safeReceiptUrl }));
         closeSwal();
         applyOcrDataToForm(ocrRes);
         toastSuccess('แนบรูปใบเสร็จและดึงข้อมูลเบื้องต้นแล้ว');
       } else {
         const url = await urlPromise;
-        setForm((prev) => ({ ...prev, [targetField]: clampString(url, 59500) }));
+        const { url: safeExtraUrl } = await ensureImageUrlWithinLimit(url, 42000, 640, 0.64);
+        setForm((prev) => ({ ...prev, [targetField]: safeExtraUrl }));
         closeSwal();
         toastSuccess('แนบรูปภาพหน้างานเรียบร้อยแล้ว');
       }
@@ -640,24 +671,38 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
     if (!uid) return;
 
     const proj = projects.find((p) => p.id === form.projectId);
-    if (!proj) {
-      toastError('กรุณาเลือกโปรเจกต์ / Event');
-      return;
-    }
-
     const payerName = clampString(form.payerName, FIELD_LIMITS.companyName);
     const vendorName = clampString(form.supplierName || form.payerName, FIELD_LIMITS.companyName);
     const description = clampString(form.description, FIELD_LIMITS.description);
 
-    if (!payerName || !description) {
-      toastError('กรุณากรอกชื่อผู้สำรองจ่ายเงินสดและรายละเอียดค่าใช้จ่าย');
-      return;
+    const nextErrors: Record<string, string> = {};
+    if (!proj) {
+      nextErrors.projectId = 'กรุณาเลือกโปรเจกต์ / ศูนย์ต้นทุน (Event Name)';
+    }
+    if (!form.paymentDate || form.paymentDate.trim().length < 8) {
+      nextErrors.paymentDate = 'กรุณาระบุวันที่ออกเงินสดจ่าย';
+    }
+    if (!payerName) {
+      nextErrors.payerName = 'กรุณากรอกชื่อผู้สำรองเงินสดจ่ายล่วงหน้า';
+    }
+    if (!description) {
+      nextErrors.description = 'กรุณากรอกรายละเอียดค่าใช้จ่ายฉุกเฉิน';
+    }
+    if ((Number(form.amount) || 0) <= 0) {
+      nextErrors.amount = 'กรุณาระบุจำนวนเงินสดที่จ่ายจริงมากกว่า 0 บาท';
     }
 
-    if ((Number(form.amount) || 0) <= 0) {
-      toastError('กรุณาระบุจำนวนเงินสดที่จ่ายจริงมากกว่า 0 บาท');
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      scrollToFirstFieldError(formRef.current);
+      toastError(
+        'กรุณากรอกข้อมูลในช่องที่จำเป็นให้ครบถ้วน',
+        Object.values(nextErrors)[0]
+      );
       return;
     }
+    setFieldErrors({});
+    if (!proj) return;
 
     setSaving(true);
     const sanitizedTeamUids = teamUids.filter(
@@ -671,7 +716,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
     let projectExistsInDb: boolean | undefined = undefined;
 
     try {
-      const projSnap = await getDoc(doc(db, 'projects', proj.id));
+      const projSnap = await getDocFromServer(doc(db, 'projects', proj.id));
       projectExistsInDb = projSnap.exists();
       if (!projectExistsInDb) {
         toastError(
@@ -680,6 +725,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         );
         return;
       }
+
+      const [{ url: safeReceiptUrl }, { url: safeExtraPhotoUrl }] = await Promise.all([
+        ensureImageUrlWithinLimit(form.receiptUrl, 42000, 640, 0.64),
+        ensureImageUrlWithinLimit(form.extraPhotoUrl, 42000, 640, 0.64),
+      ]);
 
       const voucherNo =
         editingExpense?.emergencyVoucherNo ||
@@ -725,8 +775,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         netPaid: computedNetPaid,
         paymentDate: form.paymentDate,
         monthYear: getMonthYearFromDate(form.paymentDate),
-        receiptUrl: clampString(form.receiptUrl, 58000),
-        extraPhotoUrl: clampString(form.extraPhotoUrl, 58000),
+        receiptUrl: safeReceiptUrl,
+        extraPhotoUrl: safeExtraPhotoUrl,
         scanFileUrl: clampString(form.scanFileUrl || '', 2000),
         scanFileName: clampString(form.scanFileName, 240),
         scanFileType: clampString(form.scanFileType, 90),
@@ -752,10 +802,13 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         updatedAt: serverTimestamp(),
       };
 
-      const ruleCheck = validateExpensePayloadForRules({
-        ...payloadData,
-        createdBy: editingExpense ? editingExpense.createdBy : uid,
-      });
+      const ruleCheck = validateExpensePayloadForRules(
+        {
+          ...payloadData,
+          createdBy: editingExpense ? editingExpense.createdBy : uid,
+        },
+        { isUpdate: Boolean(editingExpense) }
+      );
       if (!ruleCheck.ok) {
         toastError(
           'ข้อมูลยังไม่ครบถ้วนตามเงื่อนไขบัญชี',
@@ -786,6 +839,15 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         } as Expense;
         toastSuccess(`บันทึกเอกสาร ${voucherNo} เข้าสู่ระบบแล้ว`);
       }
+
+      rememberVendorEntry({
+        name: vendorName,
+        taxId: form.supplierTaxId,
+        entityType: form.payeeEntityType,
+        categoryId: form.categoryId,
+        categoryName: form.categoryName,
+        supplierId: form.supplierId,
+      });
 
       setShowModal(false);
 
@@ -1904,6 +1966,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
 
             <form
               id="emergency-edit-form"
+              ref={formRef}
+              noValidate
               onSubmit={handleSave}
               className="p-4 sm:p-5 overflow-y-auto overscroll-contain flex-1 min-h-0"
             >
@@ -2180,7 +2244,10 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                 </div>
 
                 {/* Project & Payment Date */}
-                <div className="col-12 col-lg-7">
+                <div
+                  className="col-12 col-lg-7"
+                  data-field-error={fieldErrors.projectId ? 'true' : undefined}
+                >
                   <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
                     <label className="form-label mb-0">โปรเจกต์ / ศูนย์ต้นทุน (Event Name) *</label>
                     {!overheadReadiness.isFullyReady && (
@@ -2196,10 +2263,13 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                     )}
                   </div>
                   <select
-                    className="form-select"
+                    className={`form-select ${fieldErrors.projectId ? FIELD_ERROR_CLASS : ''}`}
                     required
                     value={form.projectId}
-                    onChange={(e) => setForm({ ...form, projectId: e.target.value })}
+                    onChange={(e) => {
+                      clearFieldError('projectId');
+                      setForm({ ...form, projectId: e.target.value });
+                    }}
                   >
                     {projects.map((p) => (
                       <option key={p.id} value={p.id}>
@@ -2207,8 +2277,12 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                       </option>
                     ))}
                   </select>
+                  <FieldErrorText message={fieldErrors.projectId} />
                 </div>
-                <div className="col-12 col-lg-5">
+                <div
+                  className="col-12 col-lg-5"
+                  data-field-error={fieldErrors.paymentDate ? 'true' : undefined}
+                >
                   <ThaiDatePickerField
                     label={
                       <>
@@ -2219,9 +2293,13 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                       </>
                     }
                     value={form.paymentDate}
-                    onChange={(nextIso) => setForm({ ...form, paymentDate: nextIso })}
-                    highlighted={ocrUnreadableFields.includes('receiptDate')}
+                    onChange={(nextIso) => {
+                      clearFieldError('paymentDate');
+                      setForm({ ...form, paymentDate: nextIso });
+                    }}
+                    highlighted={ocrUnreadableFields.includes('receiptDate') || Boolean(fieldErrors.paymentDate)}
                   />
+                  <FieldErrorText message={fieldErrors.paymentDate} />
                 </div>
 
                 {/* Expense Category Selector */}
@@ -2269,7 +2347,10 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                   </div>
                 )}
 
-                <div className="col-md-6">
+                <div
+                  className="col-md-6"
+                  data-field-error={fieldErrors.payerName ? 'true' : undefined}
+                >
                   <label className="form-label">
                     {form.payerType === 'supplier'
                       ? 'ชื่อซัพพลายเยอร์ผู้สำรองจ่าย *'
@@ -2277,16 +2358,20 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                   </label>
                   <input
                     type="text"
-                    className="form-control"
+                    className={`form-control ${fieldErrors.payerName ? FIELD_ERROR_CLASS : ''}`}
                     required
                     value={form.payerName}
-                    onChange={(e) => setForm({ ...form, payerName: e.target.value })}
+                    onChange={(e) => {
+                      clearFieldError('payerName');
+                      setForm({ ...form, payerName: e.target.value });
+                    }}
                     placeholder={
                       form.payerType === 'supplier'
                         ? 'เช่น บริษัท เอวี โปรดักชัน จำกัด'
                         : 'เช่น นายสมชาย ใจกล้า'
                     }
                   />
+                  <FieldErrorText message={fieldErrors.payerName} />
                 </div>
                 <div className="col-md-6">
                   <label className="form-label">เบอร์ติดต่อผู้ขอเบิกคืน</label>
@@ -2306,16 +2391,34 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                       <span className="text-amber-700 ms-1">(พิมพ์เพิ่ม)</span>
                     )}
                   </label>
-                  <input
-                    type="text"
+                  <VendorAutocompleteInput
+                    value={form.supplierName}
+                    onChange={(nextVal) => setForm({ ...form, supplierName: nextVal })}
+                    onSelectVendor={(vendor) => {
+                      const matchedCat = vendor.categoryId
+                        ? categories.find((c) => c.id === vendor.categoryId)
+                        : vendor.categoryName
+                          ? categories.find((c) => c.name === vendor.categoryName)
+                          : undefined;
+                      setForm((prev) => ({
+                        ...prev,
+                        supplierName: vendor.name,
+                        supplierTaxId: vendor.taxId || prev.supplierTaxId,
+                        payeeEntityType: vendor.entityType || prev.payeeEntityType,
+                        supplierId: vendor.supplierId || prev.supplierId,
+                        categoryId: matchedCat?.id || prev.categoryId,
+                        categoryName: matchedCat?.name || vendor.categoryName || prev.categoryName,
+                      }));
+                    }}
+                    catalog={vendorCatalog}
+                    descriptionContext={form.description}
+                    amountContext={calcResult.grossTotal}
+                    placeholder="เช่น ร้านวัสดุก่อสร้าง / ปั๊มน้ำมัน / ค่าวิน"
                     className={`form-control ${
                       ocrUnreadableFields.includes('vendorName')
                         ? 'border-amber-400 bg-amber-50/40'
                         : ''
                     }`}
-                    value={form.supplierName}
-                    onChange={(e) => setForm({ ...form, supplierName: e.target.value })}
-                    placeholder="เช่น ร้านวัสดุก่อสร้าง / ปั๊มน้ำมัน / ค่าวิน"
                   />
                 </div>
                 <div className="col-md-5">
@@ -2385,7 +2488,10 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                   </select>
                 </div>
 
-                <div className="col-12">
+                <div
+                  className="col-12"
+                  data-field-error={fieldErrors.description ? 'true' : undefined}
+                >
                   <label className="form-label">
                     รายละเอียดค่าใช้จ่ายฉุกเฉิน *
                     {ocrUnreadableFields.includes('description') && (
@@ -2395,15 +2501,21 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                   <input
                     type="text"
                     className={`form-control ${
-                      ocrUnreadableFields.includes('description')
-                        ? 'border-amber-400 bg-amber-50/40'
-                        : ''
+                      fieldErrors.description
+                        ? FIELD_ERROR_CLASS
+                        : ocrUnreadableFields.includes('description')
+                          ? 'border-amber-400 bg-amber-50/40'
+                          : ''
                     }`}
                     required
                     value={form.description}
-                    onChange={(e) => setForm({ ...form, description: e.target.value })}
+                    onChange={(e) => {
+                      clearFieldError('description');
+                      setForm({ ...form, description: e.target.value });
+                    }}
                     placeholder="เช่น ซื้อปลั๊กพ่วง สายสัญญาณ HDMI และอุปกรณ์หน้างานเร่งด่วน"
                   />
+                  <FieldErrorText message={fieldErrors.description} />
                 </div>
 
                 <div className="col-12">
@@ -2465,7 +2577,10 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                     </div>
 
                     <div className="row g-2">
-                      <div className="col-md-5">
+                      <div
+                        className="col-md-5"
+                        data-field-error={fieldErrors.amount ? 'true' : undefined}
+                      >
                         <label className="form-label text-xs mb-1">
                           {amountMode === 'gross_total'
                             ? 'ยอดเต็มตามบิล / จ่ายจริง *'
@@ -2478,19 +2593,23 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                           type="text"
                           inputMode="decimal"
                           className={`form-control font-mono-num fw-bold ${
-                            ocrUnreadableFields.includes('amount')
-                              ? 'border-amber-400 bg-amber-50/40'
-                              : ''
+                            fieldErrors.amount
+                              ? FIELD_ERROR_CLASS
+                              : ocrUnreadableFields.includes('amount')
+                                ? 'border-amber-400 bg-amber-50/40'
+                                : ''
                           }`}
                           required
                           placeholder="0.00"
                           value={amountInput}
                           onChange={(e) => {
+                            clearFieldError('amount');
                             const { text, value } = sanitizeDecimalInput(e.target.value);
                             setAmountInput(text);
                             setForm({ ...form, amount: value });
                           }}
                         />
+                        <FieldErrorText message={fieldErrors.amount} />
                       </div>
                       <div className="col-6 col-md-3">
                         <label className="form-label text-xs mb-1">VAT (%)</label>

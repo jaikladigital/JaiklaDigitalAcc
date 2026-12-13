@@ -7,8 +7,13 @@ import {
   Project,
   ServiceCategory,
   Supplier,
+  UrgentExpenseRequest,
 } from '../types/accounting';
-import { StorageAssetItem } from '../firebase';
+import {
+  ensureImageUrlWithinLimit,
+  getStringUtf8Bytes,
+  StorageAssetItem,
+} from '../firebase';
 
 export const FIRESTORE_FREE_TIER_BYTES = 1024 * 1024 * 1024; // 1 GiB Spark Free Tier
 export const FIRESTORE_DOC_LIMIT_BYTES = 1024 * 1024; // 1 MiB per document hard limit
@@ -56,6 +61,19 @@ export interface ImageRecordEntry {
   isSettledSafeToPurge: boolean;
 }
 
+export interface DatabaseImageCompressCandidate {
+  key: string;
+  collectionName: 'expenses' | 'urgent_requests';
+  docId: string;
+  slot: 'receiptUrl' | 'extraPhotoUrl';
+  slotLabel: string;
+  title: string;
+  url: string;
+  bytes: number;
+  expense?: Expense;
+  urgentRequest?: UrgentExpenseRequest;
+}
+
 export interface AgeBucketStat {
   bucketId: '0_30' | '31_90' | '91_180' | 'over_180';
   label: string;
@@ -93,14 +111,78 @@ export interface WorkspaceStorageReport {
   categories: StorageBreakdownCategory[];
   ageBuckets: AgeBucketStat[];
   imageEntries: ImageRecordEntry[];
+  urgentOversizedImages: DatabaseImageCompressCandidate[];
   staleDocs: Array<{ doc: AccountingDocument; bytes: number; daysOld: number }>;
   oldCompletedProjects: Array<{ project: Project; bytes: number; daysOld: number }>;
   orphanedStorageFiles: StorageAssetItem[];
 }
 
+export function findOversizedDatabaseImages(
+  expenses: Expense[],
+  urgentRequests: UrgentExpenseRequest[],
+  thresholdBytes = 28000,
+  currentUid = '',
+  isAdmin = true
+): DatabaseImageCompressCandidate[] {
+  const results: DatabaseImageCompressCandidate[] = [];
+
+  for (const exp of expenses) {
+    const canEditExp =
+      isAdmin ||
+      ((exp.createdBy === currentUid || (exp.teamUids || []).includes(currentUid)) &&
+        !(exp.isEmergencyCash && exp.emergencyStatus === 'reimbursed'));
+    if (!canEditExp) continue;
+
+    (['receiptUrl', 'extraPhotoUrl'] as const).forEach((slot) => {
+      const url = exp[slot];
+      if (!url || !url.startsWith('data:image/')) return;
+      const bytes = getStringUtf8Bytes(url);
+      if (bytes > thresholdBytes) {
+        results.push({
+          key: `expenses_${exp.id}_${slot}`,
+          collectionName: 'expenses',
+          docId: exp.id,
+          slot,
+          slotLabel: slot === 'receiptUrl' ? 'ใบเสร็จ / สลิป (รายจ่าย)' : 'รูปหน้างาน (รายจ่าย)',
+          title: `${exp.emergencyVoucherNo || exp.eventName} · ${exp.supplierName}`,
+          url,
+          bytes,
+          expense: exp,
+        });
+      }
+    });
+  }
+
+  if (isAdmin) {
+    for (const req of urgentRequests) {
+      (['receiptUrl', 'extraPhotoUrl'] as const).forEach((slot) => {
+        const url = req[slot];
+        if (!url || !url.startsWith('data:image/')) return;
+        const bytes = getStringUtf8Bytes(url);
+        if (bytes > thresholdBytes) {
+          results.push({
+            key: `urgent_requests_${req.id}_${slot}`,
+            collectionName: 'urgent_requests',
+            docId: req.id,
+            slot,
+            slotLabel: slot === 'receiptUrl' ? 'รูปบิลต้นทาง (คำขอเบิกด่วน)' : 'รูปเพิ่มเติม (คำขอเบิกด่วน)',
+            title: `${req.voucherNo} · ${req.vendorName || req.payerName}`,
+            url,
+            bytes,
+            urgentRequest: req,
+          });
+        }
+      });
+    }
+  }
+
+  return results.sort((a, b) => b.bytes - a.bytes);
+}
+
 export function analyzeWorkspaceStorage(params: {
   documents: AccountingDocument[];
   expenses: Expense[];
+  urgentRequests?: UrgentExpenseRequest[];
   customers: Customer[];
   suppliers: Supplier[];
   projects: Project[];
@@ -111,6 +193,7 @@ export function analyzeWorkspaceStorage(params: {
   const {
     documents,
     expenses,
+    urgentRequests = [],
     customers,
     suppliers,
     projects,
@@ -362,6 +445,14 @@ export function analyzeWorkspaceStorage(params: {
     },
   ];
 
+  const urgentOversizedImages = findOversizedDatabaseImages(
+    [],
+    urgentRequests,
+    COMPRESS_THRESHOLD_BYTES,
+    '',
+    true
+  );
+
   return {
     totalFirestoreBytes,
     totalCloudStorageBytes,
@@ -391,6 +482,7 @@ export function analyzeWorkspaceStorage(params: {
       bucketsMap['over_180'],
     ],
     imageEntries: imageEntries.sort((a, b) => b.bytes - a.bytes),
+    urgentOversizedImages,
     staleDocs: staleDocs.sort((a, b) => b.daysOld - a.daysOld),
     oldCompletedProjects,
     orphanedStorageFiles,
@@ -400,42 +492,66 @@ export function analyzeWorkspaceStorage(params: {
 export async function recompressImageDataUrl(
   dataUrl: string,
   maxWidth = 460,
-  quality = 0.54
+  quality = 0.54,
+  targetMaxBytes = 42000
 ): Promise<{ optimizedUrl: string; beforeBytes: number; afterBytes: number; reduced: boolean }> {
   const beforeBytes = getUtf8Bytes(dataUrl);
   if (!dataUrl.startsWith('data:image/')) {
     return { optimizedUrl: dataUrl, beforeBytes, afterBytes: beforeBytes, reduced: false };
   }
 
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      try {
-        const scale = Math.min(1, maxWidth / (img.width || maxWidth));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(120, Math.round(img.width * scale));
-        canvas.height = Math.max(120, Math.round(img.height * scale));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve({ optimizedUrl: dataUrl, beforeBytes, afterBytes: beforeBytes, reduced: false });
-          return;
+  try {
+    const res = await ensureImageUrlWithinLimit(dataUrl, targetMaxBytes, maxWidth, quality);
+    if (res.url && res.afterBytes > 0 && res.afterBytes < beforeBytes) {
+      return {
+        optimizedUrl: res.url,
+        beforeBytes,
+        afterBytes: res.afterBytes,
+        reduced: res.afterBytes < beforeBytes * 0.94 || beforeBytes > targetMaxBytes,
+      };
+    }
+
+    // Even if beforeBytes <= targetMaxBytes, try a gentle pass at maxWidth/quality to shrink further
+    const gentle = await new Promise<{ optimizedUrl: string; afterBytes: number }>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const scale = Math.min(1, maxWidth / (img.width || maxWidth));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(120, Math.round(img.width * scale));
+          canvas.height = Math.max(120, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve({ optimizedUrl: dataUrl, afterBytes: beforeBytes });
+            return;
+          }
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const candidate = canvas.toDataURL('image/webp', quality);
+          const candidateBytes = getUtf8Bytes(candidate);
+          resolve({ optimizedUrl: candidate, afterBytes: candidateBytes });
+        } catch {
+          resolve({ optimizedUrl: dataUrl, afterBytes: beforeBytes });
         }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const candidate = canvas.toDataURL('image/webp', quality);
-        const afterBytes = getUtf8Bytes(candidate);
-        if (afterBytes > 0 && afterBytes < beforeBytes * 0.92) {
-          resolve({ optimizedUrl: candidate, beforeBytes, afterBytes, reduced: true });
-        } else {
-          resolve({ optimizedUrl: dataUrl, beforeBytes, afterBytes: beforeBytes, reduced: false });
-        }
-      } catch {
-        resolve({ optimizedUrl: dataUrl, beforeBytes, afterBytes: beforeBytes, reduced: false });
-      }
-    };
-    img.onerror = () =>
-      resolve({ optimizedUrl: dataUrl, beforeBytes, afterBytes: beforeBytes, reduced: false });
-    img.src = dataUrl;
-  });
+      };
+      img.onerror = () => resolve({ optimizedUrl: dataUrl, afterBytes: beforeBytes });
+      img.src = dataUrl;
+    });
+
+    if (gentle.afterBytes > 0 && gentle.afterBytes < beforeBytes * 0.92) {
+      return {
+        optimizedUrl: gentle.optimizedUrl,
+        beforeBytes,
+        afterBytes: gentle.afterBytes,
+        reduced: true,
+      };
+    }
+  } catch {
+    // ignore
+  }
+
+  return { optimizedUrl: dataUrl, beforeBytes, afterBytes: beforeBytes, reduced: false };
 }
 
 export function downloadStorageArchiveBackup(params: {

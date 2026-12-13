@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   query,
@@ -26,6 +27,7 @@ import {
 import {
   auth,
   db,
+  ensureImageUrlWithinLimit,
   logFirestoreError,
   OperationType,
 } from '../firebase';
@@ -62,7 +64,13 @@ import {
   findMatchedExpenseForUrgentRequest,
   hasBrokenExpenseLink,
 } from '../utils/urgentReconciliation';
+import { rememberVendorEntry } from '../utils/vendorMemory';
 import { toastError, toastSuccess } from '../utils/swal';
+import {
+  FIELD_ERROR_CLASS,
+  FieldErrorText,
+  scrollToFirstFieldError,
+} from './FieldValidationMessage';
 import { ModalPortal } from './ModalPortal';
 
 interface UrgentRequestImportModalProps {
@@ -192,10 +200,16 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
           : 'deductible'
   );
 
+  const formRef = useRef<HTMLFormElement>(null);
   const [descriptionText, setDescriptionText] = useState<string>(
     request.description?.trim() || ''
   );
   const [importingBusy, setImportingBusy] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<{
+    selectedProjectId?: string;
+    categoryValue?: string;
+    descriptionText?: string;
+  }>({});
 
   const inMemoryMatchedExpense = useMemo(
     () => findMatchedExpenseForUrgentRequest(request, expenses),
@@ -361,18 +375,31 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
     });
   };
 
-  const updateUrgentRequestAsImported = async (expenseId: string) => {
+  const updateUrgentRequestAsImported = async (
+    expenseId: string,
+    optimizedReceiptUrl?: string,
+    optimizedExtraUrl?: string
+  ) => {
+    const patch: Record<string, unknown> = {
+      status: 'imported',
+      importedExpenseId: expenseId,
+      updatedAt: serverTimestamp(),
+    };
+    if (optimizedReceiptUrl !== undefined) {
+      patch.receiptUrl = optimizedReceiptUrl;
+    }
+    if (optimizedExtraUrl !== undefined) {
+      patch.extraPhotoUrl = optimizedExtraUrl;
+    }
     try {
-      await updateDoc(doc(db, 'urgent_requests', request.id), {
-        status: 'imported',
-        importedExpenseId: expenseId,
-        updatedAt: serverTimestamp(),
-      });
+      await updateDoc(doc(db, 'urgent_requests', request.id), patch);
     } catch (updateErr) {
       // Fallback for legacy urgent_requests documents that might have missing/extra fields
       const sanitizedPayload = buildSanitizedUrgentRequestDoc(request, {
         status: 'imported',
         importedExpenseId: expenseId,
+        ...(optimizedReceiptUrl !== undefined ? { receiptUrl: optimizedReceiptUrl } : {}),
+        ...(optimizedExtraUrl !== undefined ? { extraPhotoUrl: optimizedExtraUrl } : {}),
         updatedAt: serverTimestamp(),
       });
       await setDoc(doc(db, 'urgent_requests', request.id), sanitizedPayload);
@@ -390,16 +417,38 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       return;
     }
 
-    const cleanDesc = (descriptionText || '').trim() || (request.description || '').trim();
-    if (!cleanDesc && !alreadyImportedInDb) {
-      toastError('กรุณาระบุรายละเอียดค่าใช้จ่าย');
-      return;
+    const cleanDesc = (descriptionText || '').trim();
+    const validationErrors: {
+      selectedProjectId?: string;
+      categoryValue?: string;
+      descriptionText?: string;
+    } = {};
+
+    if (!alreadyImportedInDb) {
+      if (costCenterMode === 'project' && !projects.some((p) => p.id === selectedProjectId)) {
+        validationErrors.selectedProjectId =
+          'กรุณาเลือกโปรเจกต์ / Event หรือสลับเป็น "ค่าใช้จ่ายทั่วไปของบริษัท"';
+      }
+      if (!categoryValue && categories.length > 0) {
+        validationErrors.categoryValue = 'กรุณาเลือกหมวดหมู่ค่าใช้จ่ายสำหรับลงบัญชี';
+      }
+      if (!cleanDesc && !(request.description || '').trim()) {
+        validationErrors.descriptionText =
+          'กรุณาระบุรายละเอียดเพื่อลงบัญชีและวัตถุประสงค์ทางธุรกิจ (ห้ามเว้นว่าง)';
+      }
     }
 
-    if (!alreadyImportedInDb && costCenterMode === 'project' && !projects.some((p) => p.id === selectedProjectId)) {
-      toastError('กรุณาเลือกโปรเจกต์ หรือสลับเป็นโหมดค่าใช้จ่ายทั่วไปของบริษัท');
+    if (Object.keys(validationErrors).length > 0) {
+      setFieldErrors(validationErrors);
+      scrollToFirstFieldError(formRef.current);
+      toastError(
+        'กรุณากรอกข้อมูลในช่องที่แจ้งเตือนสีแดงให้ครบถ้วน',
+        Object.values(validationErrors)[0]
+      );
       return;
     }
+    setFieldErrors({});
+    const effectiveDesc = cleanDesc || (request.description || '').trim();
 
     setImportingBusy(true);
     const activeTeam = Array.from(
@@ -412,6 +461,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
 
     let currentOpType: OperationType = OperationType.WRITE;
     let currentOpPath = `urgent_requests/${request.id}`;
+    let currentStepLabel = 'ตรวจสอบรายการในฐานข้อมูล';
     let createdExpenseId = '';
     let verifiedProjectExists: boolean | undefined = undefined;
 
@@ -465,6 +515,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       if (needsOverheadProject || needsPresetCategory) {
         currentOpType = OperationType.CREATE;
         currentOpPath = 'projects';
+        currentStepLabel = 'สร้างโปรเจกต์กลางและหมวดหมู่บริษัท';
         const infra = await ensureCompanyOverheadInfrastructure({
           uid,
           teamUids: activeTeam,
@@ -498,6 +549,10 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       }
 
       if (!targetProjectId) {
+        setFieldErrors({
+          selectedProjectId: 'ไม่พบโปรเจกต์ปลายทางสำหรับลงบัญชี กรุณาเลือกใหม่',
+        });
+        scrollToFirstFieldError(formRef.current);
         toastError(
           'ไม่พบโปรเจกต์ปลายทางสำหรับลงบัญชี',
           'กรุณาเลือกโปรเจกต์ใหม่ หรือกดเลือก "ค่าใช้จ่ายทั่วไปของบริษัท" แล้วลองอีกครั้ง'
@@ -505,14 +560,16 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         return;
       }
 
-      // Verify the target project actually exists in Firestore before creating the expense
+      // Verify the target project actually exists on the Firestore SERVER before creating the expense
+      currentStepLabel = 'ตรวจสอบความมีอยู่จริงของโปรเจกต์บนเซิร์ฟเวอร์';
       try {
-        const projSnap = await getDoc(doc(db, 'projects', targetProjectId));
+        const projSnap = await getDocFromServer(doc(db, 'projects', targetProjectId));
         verifiedProjectExists = projSnap.exists();
         if (!verifiedProjectExists) {
           if (costCenterMode === 'overhead') {
             currentOpType = OperationType.CREATE;
             currentOpPath = 'projects';
+            currentStepLabel = 'สร้างโปรเจกต์กลางบนเซิร์ฟเวอร์ใหม่';
             const rebuilt = await ensureCompanyOverheadInfrastructure({
               uid,
               teamUids: activeTeam,
@@ -526,9 +583,13 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
               overheadKind === 'selling' ? rebuilt.sellingProjectId : rebuilt.adminProjectId;
             targetEventName =
               overheadKind === 'selling' ? rebuilt.sellingProjectName : rebuilt.adminProjectName;
-            const recheck = await getDoc(doc(db, 'projects', targetProjectId));
+            const recheck = await getDocFromServer(doc(db, 'projects', targetProjectId));
             verifiedProjectExists = recheck.exists();
           } else {
+            setFieldErrors({
+              selectedProjectId: 'ไม่พบโปรเจกต์นี้ในฐานข้อมูลจริง กรุณาเลือกโปรเจกต์อื่น',
+            });
+            scrollToFirstFieldError(formRef.current);
             toastError(
               'ไม่พบโปรเจกต์ที่เลือกอยู่ในฐานข้อมูล',
               'โปรเจกต์นี้อาจถูกลบไปแล้ว กรุณาเลือกโปรเจกต์อื่นหรือสลับเป็นค่าใช้จ่ายทั่วไปของบริษัท'
@@ -537,7 +598,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
           }
         }
       } catch {
-        // Proceed if pre-read check isn't conclusive; Firestore create rule will still enforce it
+        // Proceed if server pre-read is unavailable offline; Firestore create rule enforces project existence
       }
 
       let resolvedCategoryId = '';
@@ -567,8 +628,8 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
           : `[${request.projectName || targetEventName}]`;
       const vatNoteTag = accountingPreview.foldVat ? ' [รวม VAT ต้องห้ามเป็นค่าใช้จ่าย]' : '';
       const finalDescription =
-        clampString(`${prefixTag} ${cleanDesc}${vatNoteTag}`, FIELD_LIMITS.description) ||
-        clampString(cleanDesc, FIELD_LIMITS.description) ||
+        clampString(`${prefixTag} ${effectiveDesc}${vatNoteTag}`, FIELD_LIMITS.description) ||
+        clampString(effectiveDesc, FIELD_LIMITS.description) ||
         'ค่าใช้จ่ายเบิกด่วน';
 
       const resolvedFormType: WhtFormType = accountingPreview.whtAmt > 0 ? 'PND53' : 'NONE';
@@ -590,6 +651,13 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         'ไม่ระบุร้านค้า';
       const safePayerName = clampString(request.payerName, FIELD_LIMITS.companyName) || safeSupplierName;
       const safePayerType = request.payerType === 'supplier' ? 'supplier' : 'employee';
+
+      // Re-encode any oversized receipt / extra photos cleanly before Firestore write (never truncate base64)
+      currentStepLabel = 'ตรวจสอบและลดขนาดรูปภาพบิลให้ผ่านเกณฑ์';
+      const [receiptRes, extraRes] = await Promise.all([
+        ensureImageUrlWithinLimit(request.receiptUrl, 42000, 640, 0.64),
+        ensureImageUrlWithinLimit(request.extraPhotoUrl, 42000, 640, 0.64),
+      ]);
 
       const expenseRef = doc(collection(db, 'expenses'));
       const expensePayload = {
@@ -616,8 +684,8 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         netPaid: accountingPreview.finalNetPaid,
         paymentDate: payDate,
         monthYear: getMonthYearFromDate(payDate),
-        receiptUrl: clampString(request.receiptUrl, 58000),
-        extraPhotoUrl: clampString(request.extraPhotoUrl, 58000),
+        receiptUrl: receiptRes.url,
+        extraPhotoUrl: extraRes.url,
         wht50TawiNo: '',
         wht50TawiIssued: false,
         incomeType50Tawi: clampString(resolvedCategoryName, 200),
@@ -636,7 +704,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         updatedAt: serverTimestamp(),
       };
 
-      const ruleCheck = validateExpensePayloadForRules(expensePayload);
+      const ruleCheck = validateExpensePayloadForRules(expensePayload, { isUpdate: false });
       if (!ruleCheck.ok) {
         toastError('ข้อมูลยังไม่ครบถ้วนตามเงื่อนไขบัญชี', ruleCheck.reason);
         return;
@@ -645,14 +713,29 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       // Step 1: Create the expense record in accounting first
       currentOpType = OperationType.CREATE;
       currentOpPath = `expenses/${expenseRef.id}`;
+      currentStepLabel = 'บันทึกรายจ่ายลงฐานข้อมูลบัญชี';
       await setDoc(expenseRef, expensePayload);
 
       createdExpenseId = expenseRef.id;
 
-      // Step 2: Mark the urgent_requests document as imported
+      // Remember vendor/payee for future autocomplete
+      rememberVendorEntry({
+        name: safeSupplierName,
+        taxId: clampString(request.vendorTaxId || '', FIELD_LIMITS.taxId),
+        entityType: 'corporate',
+        categoryId: resolvedCategoryId,
+        categoryName: resolvedCategoryName,
+      });
+
+      // Step 2: Mark the urgent_requests document as imported (also sync slimmer images if re-encoded)
       currentOpType = OperationType.UPDATE;
       currentOpPath = `urgent_requests/${request.id}`;
-      await updateUrgentRequestAsImported(expenseRef.id);
+      currentStepLabel = 'อัปเดตสถานะกล่องคำขอเบิกด่วนเป็นนำเข้าแล้ว';
+      await updateUrgentRequestAsImported(
+        expenseRef.id,
+        receiptRes.reencoded ? receiptRes.url : undefined,
+        extraRes.reencoded ? extraRes.url : undefined
+      );
 
       toastSuccess(
         `อนุมัติและนำเข้า ${request.voucherNo} ลงบัญชีเรียบร้อย`,
@@ -674,6 +757,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         targetCollection: targetCol,
         projectExistsInDb: verifiedProjectExists,
         alreadySavedExpenseId: createdExpenseId || undefined,
+        failedStepLabel: currentStepLabel,
       });
       toastError(friendly.title, friendly.message);
     } finally {
@@ -716,6 +800,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         {/* Scrollable Body */}
         <form
           id="urgent-import-form"
+          ref={formRef}
           noValidate
           onSubmit={handleConfirmImport}
           className="p-4 sm:p-5 space-y-4 overflow-y-auto overscroll-contain flex-1 min-h-0 text-sm"
@@ -891,12 +976,15 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
                 </div>
               </div>
             ) : (
-              <div>
+              <div data-field-error={fieldErrors.selectedProjectId ? 'true' : undefined}>
                 <label className="form-label text-xs font-semibold">เลือกโปรเจกต์ / Event *</label>
                 <select
-                  className="form-select"
+                  className={`form-select ${fieldErrors.selectedProjectId ? FIELD_ERROR_CLASS : ''}`}
                   value={selectedProjectId}
-                  onChange={(e) => setSelectedProjectId(e.target.value)}
+                  onChange={(e) => {
+                    setSelectedProjectId(e.target.value);
+                    setFieldErrors((prev) => ({ ...prev, selectedProjectId: undefined }));
+                  }}
                 >
                   {projects.map((p) => (
                     <option key={p.id} value={p.id}>
@@ -904,20 +992,24 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
                     </option>
                   ))}
                 </select>
+                <FieldErrorText message={fieldErrors.selectedProjectId} />
               </div>
             )}
           </div>
 
           {/* 2. Expense Category */}
-          <div>
+          <div data-field-error={fieldErrors.categoryValue ? 'true' : undefined}>
             <label className="form-label font-bold text-slate-900 inline-flex items-center gap-1.5">
               <Tag className="w-3.5 h-3.5 text-slate-600" />
               2. หมวดหมู่ค่าใช้จ่าย (สำหรับลงบัญชีและงบกำไรขาดทุน) *
             </label>
             <select
-              className="form-select"
+              className={`form-select ${fieldErrors.categoryValue ? FIELD_ERROR_CLASS : ''}`}
               value={categoryValue}
-              onChange={(e) => setCategoryValue(e.target.value)}
+              onChange={(e) => {
+                setCategoryValue(e.target.value);
+                setFieldErrors((prev) => ({ ...prev, categoryValue: undefined }));
+              }}
             >
               {categories.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -939,28 +1031,39 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
                 </optgroup>
               )}
             </select>
+            <FieldErrorText message={fieldErrors.categoryValue} />
           </div>
 
           {/* 3. Description + Business Purpose Chips */}
-          <div className="space-y-1.5">
+          <div
+            className="space-y-1.5"
+            data-field-error={fieldErrors.descriptionText ? 'true' : undefined}
+          >
             <label className="form-label mb-0 font-bold text-slate-900">
               3. รายละเอียดเพื่อลงบัญชีและวัตถุประสงค์ทางธุรกิจ (หลักฐานสรรพากร) *
             </label>
             <input
               type="text"
-              className="form-control"
+              className={`form-control ${fieldErrors.descriptionText ? FIELD_ERROR_CLASS : ''}`}
               required
               value={descriptionText}
-              onChange={(e) => setDescriptionText(e.target.value)}
+              onChange={(e) => {
+                setDescriptionText(e.target.value);
+                setFieldErrors((prev) => ({ ...prev, descriptionText: undefined }));
+              }}
               placeholder="เช่น ค่าชาร์จไฟฟ้ารถยนต์เดินทางพบลูกค้า / เสนองาน..."
             />
+            <FieldErrorText message={fieldErrors.descriptionText} />
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
               <span className="text-[11px] text-slate-500">เติมเหตุผลด่วน:</span>
               {PURPOSE_CHIPS.map((chip) => (
                 <button
                   key={chip}
                   type="button"
-                  onClick={() => handleAppendPurposeChip(chip)}
+                  onClick={() => {
+                    handleAppendPurposeChip(chip);
+                    setFieldErrors((prev) => ({ ...prev, descriptionText: undefined }));
+                  }}
                   className="px-2 py-0.5 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-medium text-slate-700 transition-colors"
                 >
                   + {chip}
