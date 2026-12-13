@@ -9,7 +9,6 @@ import {
   query,
   serverTimestamp,
   setDoc,
-  updateDoc,
   where,
 } from 'firebase/firestore';
 import {
@@ -43,6 +42,7 @@ import {
   VatTreatment,
   WhtFormType,
   clampString,
+  sanitizeTeamUids,
 } from '../types/accounting';
 import { formatShortDate, formatTHB, getMonthYearFromDate, getTodayISO } from '../utils/formatters';
 import {
@@ -56,14 +56,15 @@ import {
   suggestCategoryForExpenseText,
 } from '../utils/companyOverheadSetup';
 import {
+  compactExpenseCreatePayload,
   diagnoseExpensePermissionFailure,
   formatFriendlyAccountingError,
   validateExpensePayloadForRules,
 } from '../utils/thaiErrorMessages';
 import {
-  buildSanitizedUrgentRequestDoc,
   findMatchedExpenseForUrgentRequest,
   hasBrokenExpenseLink,
+  safeUpdateUrgentRequestDoc,
 } from '../utils/urgentReconciliation';
 import { rememberVendorEntry } from '../utils/vendorMemory';
 import { toastError, toastSuccess } from '../utils/swal';
@@ -232,7 +233,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
     const verifyExistingExpenseInDb = async () => {
       try {
         const linkedId = (request.importedExpenseId || '').trim();
-        if (linkedId) {
+        if (linkedId && /^[a-zA-Z0-9_-]{1,128}$/.test(linkedId)) {
           const linkedSnap = await getDoc(doc(db, 'expenses', linkedId));
           if (!cancelled && linkedSnap.exists()) {
             setDbMatchedExpense({
@@ -381,31 +382,12 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
     optimizedReceiptUrl?: string,
     optimizedExtraUrl?: string
   ) => {
-    const patch: Record<string, unknown> = {
+    await safeUpdateUrgentRequestDoc(request.id, request, {
       status: 'imported',
       importedExpenseId: expenseId,
-      updatedAt: serverTimestamp(),
-    };
-    if (optimizedReceiptUrl !== undefined) {
-      patch.receiptUrl = optimizedReceiptUrl;
-    }
-    if (optimizedExtraUrl !== undefined) {
-      patch.extraPhotoUrl = optimizedExtraUrl;
-    }
-    try {
-      await updateDoc(doc(db, 'urgent_requests', request.id), patch);
-    } catch (updateErr) {
-      // Fallback for legacy urgent_requests documents that might have missing/extra fields
-      const sanitizedPayload = buildSanitizedUrgentRequestDoc(request, {
-        status: 'imported',
-        importedExpenseId: expenseId,
-        ...(optimizedReceiptUrl !== undefined ? { receiptUrl: optimizedReceiptUrl } : {}),
-        ...(optimizedExtraUrl !== undefined ? { extraPhotoUrl: optimizedExtraUrl } : {}),
-        updatedAt: serverTimestamp(),
-      });
-      await setDoc(doc(db, 'urgent_requests', request.id), sanitizedPayload);
-      void updateErr;
-    }
+      ...(optimizedReceiptUrl !== undefined ? { receiptUrl: optimizedReceiptUrl } : {}),
+      ...(optimizedExtraUrl !== undefined ? { extraPhotoUrl: optimizedExtraUrl } : {}),
+    });
   };
 
   const handleConfirmImport = async (e?: React.FormEvent) => {
@@ -452,13 +434,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
     const effectiveDesc = cleanDesc || (request.description || '').trim();
 
     setImportingBusy(true);
-    const activeTeam = Array.from(
-      new Set(
-        [uid, ...teamUids].filter(
-          (id) => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id.trim())
-        )
-      )
-    ).slice(0, FIELD_LIMITS.maxTeamUids);
+    const activeTeam = sanitizeTeamUids(uid, teamUids);
 
     let currentOpType: OperationType = OperationType.WRITE;
     let currentOpPath = `urgent_requests/${request.id}`;
@@ -563,49 +539,65 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       }
 
       // Verify the target project actually exists on the Firestore SERVER before creating the expense
+      currentOpType = OperationType.GET;
+      currentOpPath = `projects/${targetProjectId}`;
       currentStepLabel = 'ตรวจสอบความมีอยู่จริงของโปรเจกต์บนเซิร์ฟเวอร์';
+
+      const rebuildOverheadOnServer = async () => {
+        currentOpType = OperationType.CREATE;
+        currentOpPath = 'projects';
+        currentStepLabel = 'สร้างโปรเจกต์กลางบนเซิร์ฟเวอร์ใหม่';
+        const rebuilt = await ensureCompanyOverheadInfrastructure({
+          uid,
+          teamUids: activeTeam,
+          company,
+          customers,
+          projects: projects.filter((p) => p.id !== targetProjectId),
+          categories: availableCategories,
+        });
+        availableCategories = rebuilt.createdCategories;
+        targetProjectId =
+          overheadKind === 'selling' ? rebuilt.sellingProjectId : rebuilt.adminProjectId;
+        targetEventName =
+          overheadKind === 'selling' ? rebuilt.sellingProjectName : rebuilt.adminProjectName;
+        currentOpType = OperationType.GET;
+        currentOpPath = `projects/${targetProjectId}`;
+        const recheck = await getDocFromServer(doc(db, 'projects', targetProjectId));
+        verifiedProjectExists = recheck.exists();
+      };
+
       try {
-        const projSnap = await getDocFromServer(doc(db, 'projects', targetProjectId));
-        verifiedProjectExists = projSnap.exists();
-        if (!verifiedProjectExists) {
-          if (costCenterMode === 'overhead') {
-            currentOpType = OperationType.CREATE;
-            currentOpPath = 'projects';
-            currentStepLabel = 'สร้างโปรเจกต์กลางบนเซิร์ฟเวอร์ใหม่';
-            const rebuilt = await ensureCompanyOverheadInfrastructure({
-              uid,
-              teamUids: activeTeam,
-              company,
-              customers,
-              projects: projects.filter((p) => p.id !== targetProjectId),
-              categories: availableCategories,
-            });
-            availableCategories = rebuilt.createdCategories;
-            targetProjectId =
-              overheadKind === 'selling' ? rebuilt.sellingProjectId : rebuilt.adminProjectId;
-            targetEventName =
-              overheadKind === 'selling' ? rebuilt.sellingProjectName : rebuilt.adminProjectName;
-            const recheck = await getDocFromServer(doc(db, 'projects', targetProjectId));
-            verifiedProjectExists = recheck.exists();
-          } else {
-            setFieldErrors({
-              selectedProjectId: 'ไม่พบโปรเจกต์นี้ในฐานข้อมูลจริง กรุณาเลือกโปรเจกต์อื่น',
-            });
-            scrollToFirstFieldError(formRef.current);
-            toastError(
-              'ไม่พบโปรเจกต์ที่เลือกอยู่ในฐานข้อมูล',
-              'โปรเจกต์นี้อาจถูกลบไปแล้ว กรุณาเลือกโปรเจกต์อื่นหรือสลับเป็นค่าใช้จ่ายทั่วไปของบริษัท'
-            );
-            return;
-          }
+        if (!/^[a-zA-Z0-9_-]{1,128}$/.test(targetProjectId)) {
+          verifiedProjectExists = false;
+        } else {
+          const projSnap = await getDocFromServer(doc(db, 'projects', targetProjectId));
+          verifiedProjectExists = projSnap.exists();
+        }
+        if (!verifiedProjectExists && costCenterMode === 'overhead') {
+          await rebuildOverheadOnServer();
         }
       } catch (projCheckErr) {
         const errText =
           projCheckErr instanceof Error ? projCheckErr.message.toLowerCase() : '';
-        if (errText.includes('permission')) {
+        if (!errText.includes('permission') && costCenterMode === 'overhead') {
+          await rebuildOverheadOnServer();
+        } else {
           throw projCheckErr;
         }
-        // Proceed if server pre-read is unavailable offline; Firestore create rule enforces project existence
+      }
+
+      if (verifiedProjectExists !== true) {
+        setFieldErrors({
+          selectedProjectId: 'ไม่พบโปรเจกต์นี้ในฐานข้อมูลจริงบนเซิร์ฟเวอร์ กรุณาเลือกโปรเจกต์อื่น',
+        });
+        scrollToFirstFieldError(formRef.current);
+        toastError(
+          'ไม่พบโปรเจกต์ปลายทางในฐานข้อมูล',
+          costCenterMode === 'overhead'
+            ? 'ระบบยังไม่พบโปรเจกต์กลางของบริษัทบนเซิร์ฟเวอร์ กรุณาลองกดปุ่มนำเข้าบัญชีอีกครั้งหรือตั้งค่าโปรเจกต์กลางใหม่'
+            : 'โปรเจกต์ที่เลือกอาจถูกลบไปแล้ว กรุณาเลือกโปรเจกต์อื่นหรือสลับเป็นค่าใช้จ่ายทั่วไปของบริษัท'
+        );
+        return;
       }
 
       let resolvedCategoryId = '';
@@ -667,7 +659,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       ]);
 
       const expenseRef = doc(collection(db, 'expenses'));
-      const expensePayload = {
+      const expensePayload = compactExpenseCreatePayload({
         projectId: targetProjectId,
         eventName: safeEventName,
         supplierId: '',
@@ -709,7 +701,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         teamUids: activeTeam,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      };
+      });
 
       lastExpensePayload = expensePayload;
       const ruleCheck = validateExpensePayloadForRules(expensePayload, { isUpdate: false });
@@ -718,11 +710,25 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         return;
       }
 
-      // Step 1: Create the expense record in accounting first
+      // Step 1: Create the expense record in accounting first (with single fresh-token retry on permission error)
       currentOpType = OperationType.CREATE;
       currentOpPath = `expenses/${expenseRef.id}`;
       currentStepLabel = 'บันทึกรายจ่ายลงฐานข้อมูลบัญชี';
-      await setDoc(expenseRef, expensePayload);
+      try {
+        await setDoc(expenseRef, expensePayload);
+      } catch (firstWriteErr) {
+        const msg = firstWriteErr instanceof Error ? firstWriteErr.message.toLowerCase() : '';
+        if (msg.includes('permission') && auth.currentUser) {
+          await auth.currentUser.getIdToken(true);
+          await setDoc(expenseRef, {
+            ...expensePayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          throw firstWriteErr;
+        }
+      }
 
       createdExpenseId = expenseRef.id;
 
@@ -764,6 +770,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
       if (targetCol === 'expenses' && lastExpensePayload) {
         diagResult = await diagnoseExpensePermissionFailure(lastExpensePayload, {
           isUpdate: false,
+          error,
         }).catch(() => ({}));
       }
       const friendly = formatFriendlyAccountingError(error, {

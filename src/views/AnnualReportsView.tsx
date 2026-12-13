@@ -23,12 +23,14 @@ import {
   Save,
   TrendingUp,
 } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db, logFirestoreError, OperationType } from '../firebase';
 import {
   AccountingDocument,
   AnnualFinancialLedger,
   CompanyProfile,
   Expense,
+  clampString,
+  sanitizeTeamUids,
 } from '../types/accounting';
 import { formatTHB } from '../utils/formatters';
 import {
@@ -42,6 +44,7 @@ import {
   resolveOfficeAddressForYear,
 } from '../utils/financialStatements';
 import { formatThaiLineBreaks } from '../utils/thaiText';
+import { formatFriendlyAccountingError } from '../utils/thaiErrorMessages';
 import { computeAnnualVatSummary, exportVatPurchaseReportExcel } from '../utils/vatCompliance';
 import { toastError, toastSuccess } from '../utils/swal';
 import { FinancialStatementPrintModal } from '../components/FinancialStatementPrintModal';
@@ -59,6 +62,69 @@ function fmtDiffPct(cur: number, prev: number): string {
   if (Math.abs(prev) < 0.01) return cur === 0 ? '0.0%' : '+100%';
   const pct = ((cur - prev) / Math.abs(prev)) * 100;
   return `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
+}
+
+function toFiniteNum(val: unknown): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function sanitizeAnnualLedgerForDb(ledger: LedgerDraft): Record<string, unknown> {
+  const yearBe = Math.min(2700, Math.max(2500, Math.round(toFiniteNum(ledger.fiscalYearBe) || 2568)));
+  const yearCe = Math.min(2200, Math.max(2000, Math.round(toFiniteNum(ledger.fiscalYearCe) || yearBe - 543)));
+  return {
+    fiscalYearBe: yearBe,
+    fiscalYearCe: yearCe,
+    dataSourceMode: ledger.dataSourceMode === 'live_sync' ? 'live_sync' : 'audited',
+    cashOnHand: toFiniteNum(ledger.cashOnHand),
+    cashAtBank: toFiniteNum(ledger.cashAtBank),
+    tradeReceivables: toFiniteNum(ledger.tradeReceivables),
+    accruedInterestReceivable: toFiniteNum(ledger.accruedInterestReceivable),
+    withholdingTaxAsset: toFiniteNum(ledger.withholdingTaxAsset),
+    revenueDeptReceivable: toFiniteNum(ledger.revenueDeptReceivable),
+    prepaidExpenses: toFiniteNum(ledger.prepaidExpenses),
+    workInProgress: toFiniteNum(ledger.workInProgress),
+    otherCurrentAssets: toFiniteNum(ledger.otherCurrentAssets),
+    relatedPartyLoan: toFiniteNum(ledger.relatedPartyLoan),
+    equipmentToolsCost: toFiniteNum(ledger.equipmentToolsCost),
+    equipmentToolsAccumDep: toFiniteNum(ledger.equipmentToolsAccumDep),
+    equipmentToolsDepYear: toFiniteNum(ledger.equipmentToolsDepYear),
+    equipmentOfficeCost: toFiniteNum(ledger.equipmentOfficeCost),
+    equipmentOfficeAccumDep: toFiniteNum(ledger.equipmentOfficeAccumDep),
+    equipmentOfficeDepYear: toFiniteNum(ledger.equipmentOfficeDepYear),
+    tradePayables: toFiniteNum(ledger.tradePayables),
+    unearnedRevenue: toFiniteNum(ledger.unearnedRevenue),
+    customerDeposits: toFiniteNum(ledger.customerDeposits),
+    accruedExpenses: toFiniteNum(ledger.accruedExpenses),
+    withholdingTaxPayable: toFiniteNum(ledger.withholdingTaxPayable),
+    otherCurrentLiabilities: toFiniteNum(ledger.otherCurrentLiabilities),
+    registeredCapitalShares: toFiniteNum(ledger.registeredCapitalShares),
+    parValuePerShare: toFiniteNum(ledger.parValuePerShare),
+    paidUpCapital: Math.max(0, toFiniteNum(ledger.paidUpCapital)),
+    retainedEarningsOpening: toFiniteNum(ledger.retainedEarningsOpening),
+    serviceRevenue: toFiniteNum(ledger.serviceRevenue),
+    otherIncome: toFiniteNum(ledger.otherIncome),
+    costOfServices: toFiniteNum(ledger.costOfServices),
+    sellingExpenses: toFiniteNum(ledger.sellingExpenses),
+    adminExpenses: toFiniteNum(ledger.adminExpenses),
+    incomeTaxExpense: toFiniteNum(ledger.incomeTaxExpense),
+    registrationNumber: clampString(ledger.registrationNumber, 40) || '0105562067888',
+    registrationDateTh: clampString(ledger.registrationDateTh, 80),
+    businessAddress: clampString(ledger.businessAddress, 500),
+    directorName: clampString(ledger.directorName, 150) || 'นายสาธิต จันทร์ทนต์',
+    cpaFirmName: clampString(ledger.cpaFirmName, 200),
+    cpaAuditorName: clampString(ledger.cpaAuditorName, 150),
+    cpaLicenseNo: clampString(ledger.cpaLicenseNo, 60),
+    auditDateTh: clampString(ledger.auditDateTh, 80),
+    agmMeetingNo: clampString(ledger.agmMeetingNo, 40),
+    agmDateTh: clampString(ledger.agmDateTh, 80),
+    dbdSubmitted: Boolean(ledger.dbdSubmitted),
+    rdPnd50Submitted: Boolean(ledger.rdPnd50Submitted),
+    rdPnd51Submitted: Boolean(ledger.rdPnd51Submitted),
+    taxLossCarryforward5Yr: toFiniteNum(ledger.taxLossCarryforward5Yr),
+    taxNonDeductibleAddBack: toFiniteNum(ledger.taxNonDeductibleAddBack),
+    notesSummary: clampString(ledger.notesSummary, 1500),
+  };
 }
 
 export const AnnualReportsView: React.FC<AnnualReportsViewProps> = ({
@@ -207,11 +273,15 @@ export const AnnualReportsView: React.FC<AnnualReportsViewProps> = ({
     try {
       const ledgerId = `year_${selectedYearBe}`;
       const existing = annualLedgers.find((l) => l.id === ledgerId);
-      const activeTeam = Array.from(new Set([uid, ...teamUids])).slice(0, 30);
+      const activeTeam = sanitizeTeamUids(uid, teamUids);
+      const validCreatedBy =
+        existing?.createdBy && /^[a-zA-Z0-9_-]{1,128}$/.test(existing.createdBy)
+          ? existing.createdBy
+          : uid;
 
       await setDoc(doc(db, 'annual_ledgers', ledgerId), {
-        ...updatedLedger,
-        createdBy: existing?.createdBy || uid,
+        ...sanitizeAnnualLedgerForDb(updatedLedger),
+        createdBy: validCreatedBy,
         teamUids: activeTeam,
         createdAt: existing?.createdAt || serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -221,7 +291,12 @@ export const AnnualReportsView: React.FC<AnnualReportsViewProps> = ({
         nextAddress
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `annual_ledgers/year_${selectedYearBe}`);
+      logFirestoreError(error, OperationType.WRITE, `annual_ledgers/year_${selectedYearBe}`);
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: `อัปเดตงบการเงินปี ${selectedYearBe}`,
+        targetCollection: 'annual_ledgers',
+      });
+      toastError(friendly.title, friendly.message);
     } finally {
       setSaving(false);
     }
@@ -237,18 +312,27 @@ export const AnnualReportsView: React.FC<AnnualReportsViewProps> = ({
     try {
       const ledgerId = `year_${selectedYearBe}`;
       const existing = annualLedgers.find((l) => l.id === ledgerId);
-      const activeTeam = Array.from(new Set([uid, ...teamUids])).slice(0, 30);
+      const activeTeam = sanitizeTeamUids(uid, teamUids);
+      const validCreatedBy =
+        existing?.createdBy && /^[a-zA-Z0-9_-]{1,128}$/.test(existing.createdBy)
+          ? existing.createdBy
+          : uid;
 
       await setDoc(doc(db, 'annual_ledgers', ledgerId), {
-        ...currentLedger,
-        createdBy: existing?.createdBy || uid,
+        ...sanitizeAnnualLedgerForDb(currentLedger),
+        createdBy: validCreatedBy,
         teamUids: activeTeam,
         createdAt: existing?.createdAt || serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
       toastSuccess(`บันทึกข้อมูลงบการเงินประจำปี ${selectedYearBe} ลงฐานข้อมูลเรียบร้อย`);
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `annual_ledgers/year_${selectedYearBe}`);
+      logFirestoreError(error, OperationType.WRITE, `annual_ledgers/year_${selectedYearBe}`);
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: `บันทึกงบการเงินปี ${selectedYearBe}`,
+        targetCollection: 'annual_ledgers',
+      });
+      toastError(friendly.title, friendly.message);
     } finally {
       setSaving(false);
     }
@@ -262,14 +346,18 @@ export const AnnualReportsView: React.FC<AnnualReportsViewProps> = ({
     }
     setSavingAllHistory(true);
     try {
-      const activeTeam = Array.from(new Set([uid, ...teamUids])).slice(0, 30);
+      const activeTeam = sanitizeTeamUids(uid, teamUids);
       await Promise.all(
         HISTORICAL_YEARS_BE.map((yr) => {
           const ledgerId = `year_${yr}`;
           const existing = annualLedgers.find((l) => l.id === ledgerId);
+          const validCreatedBy =
+            existing?.createdBy && /^[a-zA-Z0-9_-]{1,128}$/.test(existing.createdBy)
+              ? existing.createdBy
+              : uid;
           return setDoc(doc(db, 'annual_ledgers', ledgerId), {
-            ...AUDITED_BASELINES_BY_YEAR[yr],
-            createdBy: existing?.createdBy || uid,
+            ...sanitizeAnnualLedgerForDb(AUDITED_BASELINES_BY_YEAR[yr]),
+            createdBy: validCreatedBy,
             teamUids: activeTeam,
             createdAt: existing?.createdAt || serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -280,7 +368,12 @@ export const AnnualReportsView: React.FC<AnnualReportsViewProps> = ({
         'บันทึกงบการเงินย้อนหลัง 7 ปี (พ.ศ. 2562–2568) ลงฐานข้อมูลครบถ้วนแล้ว'
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, 'annual_ledgers/batch_2562_2568');
+      logFirestoreError(error, OperationType.WRITE, 'annual_ledgers/batch_2562_2568');
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: 'บันทึกงบการเงินย้อนหลัง 7 ปี',
+        targetCollection: 'annual_ledgers',
+      });
+      toastError(friendly.title, friendly.message);
     } finally {
       setSavingAllHistory(false);
     }

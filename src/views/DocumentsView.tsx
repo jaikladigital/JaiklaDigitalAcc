@@ -28,7 +28,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db, logFirestoreError, OperationType } from '../firebase';
 import {
   AccountingDocument,
   CompanyProfile,
@@ -43,6 +43,7 @@ import {
   Project,
   UserProfile,
   clampString,
+  sanitizeTeamUids,
 } from '../types/accounting';
 import {
   buildRevisionDocNumber,
@@ -55,6 +56,7 @@ import {
 import { bahtText } from '../utils/thaiBaht';
 import { confirmDelete, toastError, toastSuccess } from '../utils/swal';
 import { formatThaiLineBreaks } from '../utils/thaiText';
+import { formatFriendlyAccountingError } from '../utils/thaiErrorMessages';
 import { auditDocumentWht, validateThaiTaxId } from '../utils/whtCompliance';
 import { getActiveRevenueDocuments } from '../utils/vatCompliance';
 import { A4DocumentPreview } from '../components/A4DocumentPreview';
@@ -408,7 +410,7 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
     }
 
     const clean = recalculateDoc(draft);
-    const activeTeam = Array.from(new Set([uid, ...teamUids])).slice(0, FIELD_LIMITS.maxTeamUids);
+    const activeTeam = sanitizeTeamUids(uid, teamUids);
 
     // Ensure a linked project exists if user typed a new eventName manually without selecting one
     let resolvedProjectId = clean.projectId || '';
@@ -430,7 +432,13 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
         });
         resolvedProjectId = projRef.id;
       } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, 'projects');
+        logFirestoreError(err, OperationType.CREATE, 'projects');
+        const friendly = formatFriendlyAccountingError(err, {
+          actionLabel: 'สร้างโปรเจกต์อัตโนมัติสำหรับเอกสาร',
+          targetCollection: 'projects',
+        });
+        toastError(friendly.title, friendly.message);
+        return;
       }
     }
 
@@ -510,7 +518,12 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
         toastSuccess('ออกเอกสารใหม่สำเร็จ', clean.docNumber);
       }
     } catch (error) {
-      handleFirestoreError(error, clean.id ? OperationType.UPDATE : OperationType.CREATE, 'documents');
+      logFirestoreError(error, clean.id ? OperationType.UPDATE : OperationType.CREATE, 'documents');
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: clean.id ? 'บันทึกการแก้ไขเอกสาร' : 'ออกเอกสารใหม่',
+        targetCollection: 'documents',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 
@@ -694,7 +707,12 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
           updatedAt: serverTimestamp(),
         });
       } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `documents/${invDoc.id}`);
+        logFirestoreError(err, OperationType.UPDATE, `documents/${invDoc.id}`);
+        const friendly = formatFriendlyAccountingError(err, {
+          actionLabel: 'อัปเดตสถานะใบแจ้งหนี้ต้นทางเป็นชำระแล้ว',
+          targetCollection: 'documents',
+        });
+        toastError(friendly.title, friendly.message);
       }
     }
 
@@ -710,7 +728,12 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
       await deleteDoc(doc(db, 'documents', d.id));
       toastSuccess('ลบเอกสารเรียบร้อย');
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `documents/${d.id}`);
+      logFirestoreError(error, OperationType.DELETE, `documents/${d.id}`);
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: `ลบเอกสาร ${d.docNumber}`,
+        targetCollection: 'documents',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 

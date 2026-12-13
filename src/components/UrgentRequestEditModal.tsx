@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import {
   AlertCircle,
   ArrowRightCircle,
@@ -52,10 +52,10 @@ import {
   scanReceiptFromDataUrlOrImage,
 } from '../utils/receiptOcrClient';
 import {
-  buildSanitizedUrgentRequestDoc,
   findMatchedExpenseForUrgentRequest,
   getEffectiveUrgentRequestStatus,
   hasBrokenExpenseLink,
+  safeUpdateUrgentRequestDoc,
 } from '../utils/urgentReconciliation';
 import { formatFriendlyAccountingError } from '../utils/thaiErrorMessages';
 import { buildVendorCatalog, rememberVendorEntry } from '../utils/vendorMemory';
@@ -453,19 +453,12 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
         ...(linkedExpenseId ? { importedExpenseId: linkedExpenseId } : {}),
       };
 
-      try {
-        await updateDoc(doc(db, 'urgent_requests', request.id), {
-          ...editableFields,
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        const sanitizedPayload = buildSanitizedUrgentRequestDoc(request, {
-          ...editableFields,
-          importedExpenseId: linkedExpenseId || request.importedExpenseId || '',
-          updatedAt: serverTimestamp(),
-        });
-        await setDoc(doc(db, 'urgent_requests', request.id), sanitizedPayload);
-      }
+      await safeUpdateUrgentRequestDoc(request.id, request, {
+        ...editableFields,
+        ...(linkedExpenseId || request.importedExpenseId
+          ? { importedExpenseId: linkedExpenseId || request.importedExpenseId }
+          : {}),
+      });
 
       if (isAlreadyImported && linkedExpenseId && syncPhotosToImported) {
         try {

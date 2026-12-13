@@ -8,17 +8,19 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import { Building2, FilePlus2, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db, logFirestoreError, OperationType } from '../firebase';
 import {
   AccountingDocument,
   Customer,
   FIELD_LIMITS,
   Project,
   clampString,
+  sanitizeTeamUids,
 } from '../types/accounting';
 import { formatTHB } from '../utils/formatters';
 import { confirmDelete, toastError, toastSuccess } from '../utils/swal';
 import { formatThaiLineBreaks } from '../utils/thaiText';
+import { formatFriendlyAccountingError } from '../utils/thaiErrorMessages';
 import { ThaiText } from '../components/ThaiText';
 import { ModalPortal } from '../components/ModalPortal';
 
@@ -158,7 +160,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       return;
     }
 
-    const activeTeam = Array.from(new Set([uid, ...teamUids])).slice(0, FIELD_LIMITS.maxTeamUids);
+    const activeTeam = sanitizeTeamUids(uid, teamUids);
 
     const payload = {
       companyName,
@@ -187,7 +189,12 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       }
       setShowModal(false);
     } catch (error) {
-      handleFirestoreError(error, editing ? OperationType.UPDATE : OperationType.CREATE, 'customers');
+      logFirestoreError(error, editing ? OperationType.UPDATE : OperationType.CREATE, 'customers');
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: editing ? 'อัปเดตข้อมูลลูกค้า' : 'เพิ่มข้อมูลลูกค้าใหม่',
+        targetCollection: 'customers',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 
@@ -199,7 +206,12 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       if (selectedAnalyticsId === c.id) setSelectedAnalyticsId(null);
       toastSuccess('ลบข้อมูลลูกค้าแล้ว');
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `customers/${c.id}`);
+      logFirestoreError(error, OperationType.DELETE, `customers/${c.id}`);
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: `ลบข้อมูลลูกค้า ${c.companyName}`,
+        targetCollection: 'customers',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 

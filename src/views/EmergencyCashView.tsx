@@ -6,7 +6,6 @@ import {
   doc,
   getDocFromServer,
   serverTimestamp,
-  setDoc,
   updateDoc,
 } from 'firebase/firestore';
 import {
@@ -59,6 +58,7 @@ import {
   VatTreatment,
   WhtFormType,
   clampString,
+  sanitizeTeamUids,
 } from '../types/accounting';
 import {
   formatShortDate,
@@ -106,15 +106,16 @@ import {
   suggestCategoryForExpenseText,
 } from '../utils/companyOverheadSetup';
 import {
+  compactExpenseCreatePayload,
   diagnoseExpensePermissionFailure,
   formatFriendlyAccountingError,
   validateExpensePayloadForRules,
 } from '../utils/thaiErrorMessages';
 import {
-  buildSanitizedUrgentRequestDoc,
   findMatchedExpenseForUrgentRequest,
   getEffectiveUrgentRequestStatus,
   hasBrokenExpenseLink,
+  safeUpdateUrgentRequestDoc,
 } from '../utils/urgentReconciliation';
 import {
   buildVendorCatalog,
@@ -478,7 +479,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
     if (!uid) return;
     const cust = customers.find((c) => c.id === quickProjForm.customerId);
     if (!cust) return;
-    const activeTeam = Array.from(new Set([uid, ...teamUids])).slice(0, FIELD_LIMITS.maxTeamUids);
+    const activeTeam = sanitizeTeamUids(uid, teamUids);
 
     try {
       const refDoc = await addDoc(collection(db, 'projects'), {
@@ -709,20 +710,18 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
     if (!proj) return;
 
     setSaving(true);
-    const sanitizedTeamUids = teamUids.filter(
-      (id): id is string => typeof id === 'string' && id.trim().length > 0
-    );
-    const activeTeam = Array.from(new Set([uid, ...sanitizedTeamUids])).slice(
-      0,
-      FIELD_LIMITS.maxTeamUids
-    );
+    const activeTeam = sanitizeTeamUids(uid, teamUids);
 
     let projectExistsInDb: boolean | undefined = undefined;
     let lastAttemptedPayload: Record<string, unknown> | null = null;
 
     try {
-      const projSnap = await getDocFromServer(doc(db, 'projects', proj.id));
-      projectExistsInDb = projSnap.exists();
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(proj.id)) {
+        projectExistsInDb = false;
+      } else {
+        const projSnap = await getDocFromServer(doc(db, 'projects', proj.id));
+        projectExistsInDb = projSnap.exists();
+      }
       if (!projectExistsInDb) {
         toastError(
           'ไม่พบโปรเจกต์ปลายทางในฐานข้อมูล',
@@ -807,10 +806,17 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         updatedAt: serverTimestamp(),
       };
 
-      const createOrUpdatePayload = {
+      const createPayload = compactExpenseCreatePayload({
         ...payloadData,
-        createdBy: editingExpense ? editingExpense.createdBy : uid,
-      };
+        createdBy: uid,
+        createdAt: serverTimestamp(),
+      });
+      const createOrUpdatePayload = editingExpense
+        ? {
+            ...payloadData,
+            createdBy: editingExpense.createdBy,
+          }
+        : createPayload;
       lastAttemptedPayload = createOrUpdatePayload;
 
       const ruleCheck = validateExpensePayloadForRules(createOrUpdatePayload, {
@@ -826,26 +832,51 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
 
       let savedExpense: Expense;
 
-      if (editingExpense) {
-        await updateDoc(doc(db, 'expenses', editingExpense.id), payloadData);
-        savedExpense = {
-          ...editingExpense,
-          ...payloadData,
-        } as Expense;
-        toastSuccess(`อัปเดตใบเบิกเงินสดฉุกเฉิน ${voucherNo} เรียบร้อย`);
-      } else {
+      const performExpenseWrite = async (): Promise<Expense> => {
+        if (editingExpense) {
+          await updateDoc(doc(db, 'expenses', editingExpense.id), payloadData);
+          return {
+            ...editingExpense,
+            ...payloadData,
+          } as Expense;
+        }
         const refDoc = await addDoc(collection(db, 'expenses'), {
-          ...payloadData,
-          createdBy: uid,
+          ...createPayload,
           createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
         });
-        savedExpense = {
+        return {
           id: refDoc.id,
           ...payloadData,
           createdBy: uid,
         } as Expense;
-        toastSuccess(`บันทึกเอกสาร ${voucherNo} เข้าสู่ระบบแล้ว`);
+      };
+
+      try {
+        savedExpense = await performExpenseWrite();
+      } catch (writeErr) {
+        const errCode = (writeErr as { code?: string })?.code || '';
+        const errMsg = writeErr instanceof Error ? writeErr.message : String(writeErr || '');
+        if (
+          (errCode === 'permission-denied' || errMsg.toLowerCase().includes('permission')) &&
+          auth.currentUser
+        ) {
+          try {
+            await auth.currentUser.getIdToken(true);
+            savedExpense = await performExpenseWrite();
+          } catch (retryErr) {
+            throw retryErr;
+          }
+        } else {
+          throw writeErr;
+        }
       }
+
+      toastSuccess(
+        editingExpense
+          ? `อัปเดตใบเบิกเงินสดฉุกเฉิน ${voucherNo} เรียบร้อย`
+          : `บันทึกเอกสาร ${voucherNo} เข้าสู่ระบบแล้ว`
+      );
 
       rememberVendorEntry({
         name: vendorName,
@@ -872,6 +903,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       const diagResult = lastAttemptedPayload
         ? await diagnoseExpensePermissionFailure(lastAttemptedPayload, {
             isUpdate: Boolean(editingExpense),
+            error,
           })
         : {};
       const friendly = formatFriendlyAccountingError(error, {
@@ -926,22 +958,10 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
     try {
       await deleteDoc(doc(db, 'expenses', exp.id));
       if (linkedUrgent) {
-        try {
-          await updateDoc(doc(db, 'urgent_requests', linkedUrgent.id), {
-            status: 'pending_review',
-            importedExpenseId: '',
-            updatedAt: serverTimestamp(),
-          });
-        } catch {
-          await setDoc(
-            doc(db, 'urgent_requests', linkedUrgent.id),
-            buildSanitizedUrgentRequestDoc(linkedUrgent, {
-              status: 'pending_review',
-              importedExpenseId: '',
-              updatedAt: serverTimestamp(),
-            })
-          ).catch(() => {});
-        }
+        await safeUpdateUrgentRequestDoc(linkedUrgent.id, linkedUrgent, {
+          status: 'pending_review',
+          importedExpenseId: '',
+        }).catch(() => {});
       }
       toastSuccess(`ลบรายการ ${exp.emergencyVoucherNo || ''} เรียบร้อยแล้ว`);
     } catch (error) {
@@ -976,20 +996,10 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
 
     if (effectiveStatus === 'imported') {
       if (latest.status !== 'imported' && matchedExpense) {
-        void updateDoc(doc(db, 'urgent_requests', latest.id), {
+        void safeUpdateUrgentRequestDoc(latest.id, latest, {
           status: 'imported',
           importedExpenseId: matchedExpense.id,
-          updatedAt: serverTimestamp(),
-        }).catch(() =>
-          setDoc(
-            doc(db, 'urgent_requests', latest.id),
-            buildSanitizedUrgentRequestDoc(latest, {
-              status: 'imported',
-              importedExpenseId: matchedExpense.id,
-              updatedAt: serverTimestamp(),
-            })
-          ).catch(() => {})
-        );
+        }).catch(() => {});
       }
       toastSuccess(
         `รายการ ${latest.voucherNo} ถูกนำเข้าบัญชีเรียบร้อยแล้ว`,
@@ -1004,20 +1014,9 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
 
   const handleRejectUrgentRequest = async (req: UrgentExpenseRequest) => {
     try {
-      try {
-        await updateDoc(doc(db, 'urgent_requests', req.id), {
-          status: 'rejected',
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        await setDoc(
-          doc(db, 'urgent_requests', req.id),
-          buildSanitizedUrgentRequestDoc(req, {
-            status: 'rejected',
-            updatedAt: serverTimestamp(),
-          })
-        );
-      }
+      await safeUpdateUrgentRequestDoc(req.id, req, {
+        status: 'rejected',
+      });
       toastSuccess(`ปิดคำขอ ${req.voucherNo} เรียบร้อย`);
     } catch (error) {
       logFirestoreError(error, OperationType.UPDATE, `urgent_requests/${req.id}`);

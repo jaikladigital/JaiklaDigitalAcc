@@ -97,6 +97,53 @@ function checkOptStr(
   return null;
 }
 
+const OPTIONAL_EMPTY_STRING_KEYS = new Set<string>([
+  'supplierId',
+  'supplierTaxId',
+  'supplierAddress',
+  'whtIncomeCode',
+  'categoryId',
+  'categoryName',
+  'receiptUrl',
+  'extraPhotoUrl',
+  'scanFileUrl',
+  'scanFileName',
+  'scanFileType',
+  'wht50TawiNo',
+  'incomeType50Tawi',
+  'emergencyVoucherNo',
+  'payerName',
+  'payerPhone',
+  'urgencyReason',
+  'lineNotifiedAt',
+  'lineNotifyChannel',
+]);
+
+const OPTIONAL_ZERO_NUMBER_KEYS = new Set<string>([
+  'nonDeductibleVatAmount',
+  'scanPageCount',
+  'scanFileSizeBytes',
+]);
+
+const OPTIONAL_FALSE_BOOL_KEYS = new Set<string>(['wht50TawiIssued', 'isEmergencyCash']);
+
+/**
+ * Strips empty optional strings, zero optional counters, and false optional flags
+ * from a newly created `expenses` document so Firestore security rules short-circuit
+ * optional checks cleanly and documents stay compact. Never strips required fields.
+ */
+export function compactExpenseCreatePayload<T extends Record<string, unknown>>(payload: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(payload)) {
+    if (val === undefined) continue;
+    if (OPTIONAL_EMPTY_STRING_KEYS.has(key) && val === '') continue;
+    if (OPTIONAL_ZERO_NUMBER_KEYS.has(key) && val === 0) continue;
+    if (OPTIONAL_FALSE_BOOL_KEYS.has(key) && val === false) continue;
+    out[key] = val;
+  }
+  return out as T;
+}
+
 /**
  * Validates an outgoing `expenses` payload against Firestore rules invariants
  * before sending it to the server, returning plain Thai feedback naming the exact field if invalid.
@@ -251,7 +298,7 @@ export function validateExpensePayloadForRules(
   }
 
   const monthYear = String(payload.monthYear || '');
-  if (!/^\d{4}-\d{2}$/.test(monthYear)) {
+  if (!/^[0-9]{4}-[0-9]{2}$/.test(monthYear)) {
     return {
       ok: false,
       reason: 'รูปแบบเดือนบัญชี (YYYY-MM) ไม่ถูกต้อง กรุณาตรวจสอบวันที่จ่ายเงินอีกครั้ง',
@@ -295,6 +342,37 @@ export function validateExpensePayloadForRules(
     };
   }
 
+  const optionalNumberChecks: Array<[string, string]> = [
+    ['preVatBaseAmount', 'ฐานราคาก่อน VAT'],
+    ['nonDeductibleVatAmount', 'ยอด VAT ต้องห้าม'],
+    ['scanPageCount', 'จำนวนหน้าเอกสารสแกน'],
+    ['scanFileSizeBytes', 'ขนาดไฟล์สแกน'],
+  ];
+  for (const [key, labelTh] of optionalNumberChecks) {
+    if (key in payload && payload[key] !== undefined) {
+      const n = Number(payload[key]);
+      if (typeof payload[key] !== 'number' || !Number.isFinite(n) || n < 0) {
+        return { ok: false, reason: `ข้อมูล "${labelTh}" ต้องเป็นตัวเลขที่ถูกต้องตั้งแต่ 0 ขึ้นไป` };
+      }
+    }
+  }
+
+  if (
+    'wht50TawiIssued' in payload &&
+    payload.wht50TawiIssued !== undefined &&
+    typeof payload.wht50TawiIssued !== 'boolean'
+  ) {
+    return { ok: false, reason: 'สถานะการออก 50 ทวิไม่ถูกต้อง' };
+  }
+
+  if (
+    'isEmergencyCash' in payload &&
+    payload.isEmergencyCash !== undefined &&
+    typeof payload.isEmergencyCash !== 'boolean'
+  ) {
+    return { ok: false, reason: 'ตัวบ่งชี้รายการเงินสดฉุกเฉินไม่ถูกต้อง' };
+  }
+
   const receiptUrl = String(payload.receiptUrl || '');
   const extraPhotoUrl = String(payload.extraPhotoUrl || '');
   if (getUtf8ByteLength(receiptUrl) > 60000 || getUtf8ByteLength(extraPhotoUrl) > 60000) {
@@ -320,7 +398,8 @@ export function validateExpensePayloadForRules(
     teamUids.length < 1 ||
     teamUids.length > 30 ||
     typeof teamUids[0] !== 'string' ||
-    !teamUids.includes(currentUser.uid)
+    !teamUids.includes(currentUser.uid) ||
+    !teamUids.every((id) => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id))
   ) {
     return {
       ok: false,
@@ -333,20 +412,22 @@ export function validateExpensePayloadForRules(
 
 /**
  * Runs a targeted non-destructive server check when an `expenses` write fails with PERMISSION_DENIED
- * to pinpoint whether the cause is unverified auth, missing parent project on server, or rule schema mismatch.
+ * to pinpoint whether the cause is unverified auth, stale token, missing parent project on server, or rule schema mismatch.
  */
 export async function diagnoseExpensePermissionFailure(
   payload: Record<string, unknown>,
-  options?: { isUpdate?: boolean }
+  options?: { isUpdate?: boolean; error?: unknown }
 ): Promise<{ projectExistsOnServer?: boolean; diagnosticDetail?: string }> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
     return { diagnosticDetail: 'ไม่พบข้อมูลเซสชันผู้ใช้ (กรุณาเข้าสู่ระบบใหม่)' };
   }
 
+  let emailVerifiedClaim = Boolean(currentUser.emailVerified);
   try {
-    const tokenRes = await currentUser.getIdTokenResult();
-    if (!currentUser.emailVerified && !tokenRes.claims.email_verified) {
+    const tokenRes = await currentUser.getIdTokenResult(true);
+    emailVerifiedClaim = Boolean(currentUser.emailVerified || tokenRes.claims.email_verified);
+    if (!emailVerifiedClaim) {
       return {
         diagnosticDetail: `อีเมล ${currentUser.email || currentUser.uid} ยังไม่ได้ยืนยันสิทธิ์ (email_verified = false)`,
       };
@@ -382,21 +463,71 @@ export async function diagnoseExpensePermissionFailure(
     }
   }
 
+  const rawErrCode =
+    (options?.error as { code?: string } | undefined)?.code ||
+    (options?.error instanceof Error ? options.error.name : '');
   const payloadKeys = Object.keys(payload).join(', ');
+  const descriptionLen = String(payload.description || '').length;
+  const eventNameLen = String(payload.eventName || '').length;
+  const supplierNameLen = String(payload.supplierName || '').length;
+  const monthYearVal = String(payload.monthYear || '');
+  const paymentDateVal = String(payload.paymentDate || '');
+  const teamUidsArr = Array.isArray(payload.teamUids) ? payload.teamUids : [];
+
   console.warn('[Accounting Diagnostic] Expense payload failed Firestore write:', {
     target: getFirebaseTargetInfo(),
     uid: currentUser.uid,
     email: currentUser.email,
     emailVerified: currentUser.emailVerified,
+    emailVerifiedClaim,
+    errorCode: rawErrCode,
     projectId,
     projectExistsOnServer,
+    monthYear: monthYearVal,
+    paymentDate: paymentDateVal,
+    descriptionLen,
+    eventNameLen,
+    supplierNameLen,
+    teamCount: teamUidsArr.length,
     keys: payloadKeys,
     receiptBytes: getUtf8ByteLength(String(payload.receiptUrl || '')),
     extraPhotoBytes: getUtf8ByteLength(String(payload.extraPhotoUrl || '')),
   });
 
-  return { projectExistsOnServer };
+  return {
+    projectExistsOnServer,
+    diagnosticDetail: projectExistsOnServer
+      ? `โปรเจกต์ปลายทาง (${projectId}) และสิทธิ์ผู้ใช้ (${currentUser.email || currentUser.uid}) ถูกต้อง แต่คำขอเขียนถูกกฎความปลอดภัยของเซิร์ฟเวอร์ปฏิเสธ${rawErrCode ? ` [${rawErrCode}]` : ''}`
+      : undefined,
+  };
 }
+
+export type AccountingTargetCollection =
+  | 'expenses'
+  | 'urgent_requests'
+  | 'projects'
+  | 'documents'
+  | 'customers'
+  | 'suppliers'
+  | 'service_categories'
+  | 'annual_ledgers'
+  | 'settings'
+  | 'users'
+  | 'general';
+
+const COLLECTION_LABEL_TH: Record<AccountingTargetCollection, string> = {
+  expenses: 'สมุดรายจ่ายบัญชี',
+  urgent_requests: 'กล่องคำขอเบิกด่วน',
+  projects: 'โปรเจกต์ / ศูนย์ต้นทุน',
+  documents: 'เอกสารบัญชี (QT/INV/REC)',
+  customers: 'ฐานข้อมูลลูกค้า',
+  suppliers: 'ซัพพลายเยอร์ / คู่ค้า',
+  service_categories: 'หมวดหมู่บริการและค่าใช้จ่าย',
+  annual_ledgers: 'งบการเงินประจำปี',
+  settings: 'การตั้งค่าบริษัทและระบบ',
+  users: 'ข้อมูลสิทธิ์ผู้ใช้งาน',
+  general: 'ฐานข้อมูลระบบบัญชี',
+};
 
 /**
  * Converts technical Firebase/Firestore/Auth/Network errors into clear, plain Thai explanations
@@ -406,7 +537,7 @@ export function formatFriendlyAccountingError(
   error: unknown,
   context: {
     actionLabel: string;
-    targetCollection?: 'expenses' | 'urgent_requests' | 'projects' | 'general';
+    targetCollection?: AccountingTargetCollection;
     projectExistsInDb?: boolean;
     alreadySavedExpenseId?: string;
     failedStepLabel?: string;
@@ -419,6 +550,8 @@ export function formatFriendlyAccountingError(
   const email = currentUser?.email || '';
   const isVerified = Boolean(currentUser?.emailVerified);
   const { databaseId } = getFirebaseTargetInfo();
+  const targetCol = context.targetCollection || 'general';
+  const colLabel = COLLECTION_LABEL_TH[targetCol] || COLLECTION_LABEL_TH.general;
 
   const title = `${context.actionLabel}ไม่สำเร็จ`;
   const stepNote = context.failedStepLabel ? ` (ขั้นตอน: ${context.failedStepLabel})` : '';
@@ -439,13 +572,20 @@ export function formatFriendlyAccountingError(
       };
     }
 
+    if (targetCol === 'urgent_requests' && email !== 'jaikladigital@gmail.com') {
+      return {
+        title,
+        message: `การจัดการกล่องคำขอเบิกด่วนจำกัดเฉพาะบัญชีผู้ดูแลระบบ (jaikladigital@gmail.com) เท่านั้น ขณะนี้คุณเข้าสู่ระบบด้วย ${email || 'บัญชีอื่น'}`,
+      };
+    }
+
     if (
-      context.targetCollection === 'urgent_requests' &&
+      (targetCol === 'settings' || targetCol === 'users') &&
       email !== 'jaikladigital@gmail.com'
     ) {
       return {
         title,
-        message: `การจัดการกล่องคำขอเบิกด่วนจำกัดเฉพาะบัญชีผู้ดูแลระบบ (jaikladigital@gmail.com) เท่านั้น ขณะนี้คุณเข้าสู่ระบบด้วย ${email || 'บัญชีอื่น'}`,
+        message: `การปรับแก้${colLabel}จำกัดเฉพาะบัญชีผู้ดูแลระบบ (Admin) เท่านั้น ขณะนี้คุณเข้าสู่ระบบด้วย ${email || 'บัญชีอื่น'}`,
       };
     }
 
@@ -465,26 +605,23 @@ export function formatFriendlyAccountingError(
       };
     }
 
-    if (context.targetCollection === 'expenses') {
+    if (targetCol === 'expenses') {
       return {
         title,
-        message:
-          `ฐานข้อมูล (${databaseId}) ปฏิเสธการบันทึกรายจ่าย${stepNote}${diagNote} สำหรับบัญชี ${email || currentUser.uid} — กรุณารีเฟรชหน้าเว็บ 1 ครั้ง (เพื่อให้รับกติกาฐานข้อมูลล่าสุด) แล้วกดบันทึกใหม่อีกครั้ง`,
+        message: `ฐานข้อมูล (${databaseId}) ปฏิเสธการบันทึก${colLabel}${stepNote}${diagNote} สำหรับบัญชี ${email || currentUser.uid} — กรุณารีเฟรชหน้าเว็บ 1 ครั้งแล้วลองบันทึกใหม่อีกครั้ง`,
       };
     }
 
-    if (context.targetCollection === 'urgent_requests') {
+    if (targetCol === 'urgent_requests') {
       return {
         title,
-        message:
-          `ไม่สามารถอัปเดตคำขอเบิกด่วนได้${stepNote}${diagNote} สำหรับบัญชี ${email || currentUser.uid} บนฐานข้อมูล ${databaseId || '(default)'} กรุณาลองรีเฟรชหน้าเว็บหรือตรวจสอบว่าคำขอยังไม่ถูกลบ`,
+        message: `ไม่สามารถอัปเดต${colLabel}ได้${stepNote}${diagNote} สำหรับบัญชี ${email || currentUser.uid} บนฐานข้อมูล ${databaseId || '(default)'} กรุณาลองรีเฟรชหน้าเว็บหรือตรวจสอบว่าคำขอยังไม่ถูกลบ`,
       };
     }
 
     return {
       title,
-      message:
-        `ระบบไม่ได้รับอนุญาตให้บันทึกข้อมูลรายการนี้${stepNote}${diagNote} (บัญชี: ${email || currentUser.uid}) กรุณารีเฟรชหน้าเว็บหรือเข้าสู่ระบบใหม่อีกครั้ง`,
+      message: `ระบบไม่ได้รับอนุญาตให้ดำเนินการในส่วน "${colLabel}"${stepNote}${diagNote} (บัญชี: ${email || currentUser.uid}) กรุณาตรวจสอบความครบถ้วนของข้อมูลหรือรีเฟรชหน้าเว็บแล้วลองใหม่`,
     };
   }
 
@@ -517,7 +654,7 @@ export function formatFriendlyAccountingError(
   return {
     title,
     message: raw
-      ? `เกิดข้อผิดพลาดระหว่างบันทึกข้อมูล${stepNote}: ${raw}`
+      ? `เกิดข้อผิดพลาดระหว่าง${context.actionLabel}${stepNote}: ${raw}`
       : 'เกิดข้อผิดพลาดที่ไม่คาดคิด กรุณาลองใหม่อีกครั้ง',
   };
 }

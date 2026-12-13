@@ -17,7 +17,7 @@ import {
 import {
   auth,
   db,
-  handleFirestoreError,
+  logFirestoreError,
   OperationType,
   uploadAssetFile,
 } from '../firebase';
@@ -34,6 +34,7 @@ import { HISTORICAL_OFFICE_ADDRESS_2562_2568 } from '../utils/financialStatement
 import { closeSwal, showUploadLoading, toastError, toastSuccess } from '../utils/swal';
 import { sendTestLineNotification } from '../utils/lineClient';
 import { formatThaiLineBreaks } from '../utils/thaiText';
+import { formatFriendlyAccountingError } from '../utils/thaiErrorMessages';
 import { JaiklaLogoSVG, JaiklaSignatureSVG, JaiklaStampSVG } from '../components/BrandAssets';
 import { ThaiText } from '../components/ThaiText';
 import { VisualEffectsToggle, useVisualEffects } from '../contexts/VisualEffectsContext';
@@ -345,13 +346,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             (ledger.registrationNumber || '') !== cleanRegNo ||
             (ledger.directorName || '') !== cleanDirector;
           if (needsUpdate) {
-            await updateDoc(doc(db, 'annual_ledgers', ledger.id), {
-              businessAddress: cleanAddress,
-              registrationNumber: cleanRegNo,
-              directorName: cleanDirector,
-              updatedAt: serverTimestamp(),
-            });
-            syncedLedgersCount += 1;
+            try {
+              await updateDoc(doc(db, 'annual_ledgers', ledger.id), {
+                businessAddress: cleanAddress,
+                registrationNumber: cleanRegNo,
+                directorName: cleanDirector,
+                updatedAt: serverTimestamp(),
+              });
+              syncedLedgersCount += 1;
+            } catch (ledgerErr) {
+              logFirestoreError(ledgerErr, OperationType.UPDATE, `annual_ledgers/${ledger.id}`);
+            }
           }
         }
       }
@@ -363,7 +368,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           : 'เอกสารใหม่และเอกสารที่ใช้งานอยู่ (QT/INV/REC/50 ทวิ) ใช้ข้อมูลล่าสุดแล้ว'
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, 'settings/company_profile');
+      logFirestoreError(error, OperationType.WRITE, 'settings/company_profile');
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: 'บันทึกข้อมูลบริษัทและการตั้งค่าระบบ',
+        targetCollection: 'settings',
+      });
+      toastError(friendly.title, friendly.message);
     } finally {
       setSaving(false);
     }
@@ -410,7 +420,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
       toastSuccess(`อัปเดตสิทธิ์ของ ${member.displayName} เป็น ${nextRole} แล้ว`);
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `users/${member.uid}`);
+      logFirestoreError(error, OperationType.UPDATE, `users/${member.uid}`);
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: `อัปเดตสิทธิ์ผู้ใช้งาน ${member.displayName}`,
+        targetCollection: 'users',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 
@@ -476,11 +491,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               );
             } catch (error: unknown) {
               const code = (error as { code?: string })?.code || '';
-              if (code === 'not-found') {
+              if (code === 'not-found' || code === 'permission-denied') {
                 try {
+                  const merged = { ...DEFAULT_COMPANY_PROFILE, ...company };
                   await setDoc(doc(db, 'settings', 'company_profile'), {
-                    ...DEFAULT_COMPANY_PROFILE,
-                    ...company,
+                    companyNameTh: (merged.companyNameTh || DEFAULT_COMPANY_PROFILE.companyNameTh).trim().slice(0, 200),
+                    companyNameEn: (merged.companyNameEn || DEFAULT_COMPANY_PROFILE.companyNameEn).trim().slice(0, 200),
+                    taxId: (merged.taxId || DEFAULT_COMPANY_PROFILE.taxId).trim().slice(0, 30),
+                    branch: (merged.branch || 'สำนักงานใหญ่').trim().slice(0, 100),
+                    address: (merged.address || DEFAULT_COMPANY_PROFILE.address).trim().slice(0, 500),
+                    phone: (merged.phone || DEFAULT_COMPANY_PROFILE.phone).trim().slice(0, 100),
+                    email: (merged.email || DEFAULT_COMPANY_PROFILE.email).trim().slice(0, 150),
+                    bankName: (merged.bankName || DEFAULT_COMPANY_PROFILE.bankName).trim().slice(0, 150),
+                    bankBranch: (merged.bankBranch || DEFAULT_COMPANY_PROFILE.bankBranch).trim().slice(0, 150),
+                    bankAccountNo: (merged.bankAccountNo || DEFAULT_COMPANY_PROFILE.bankAccountNo).trim().slice(0, 50),
+                    bankAccountName: (merged.bankAccountName || DEFAULT_COMPANY_PROFILE.bankAccountName).trim().slice(0, 200),
+                    defaultVatRate: Math.min(30, Math.max(0, Number(merged.defaultVatRate ?? 7) || 0)),
+                    defaultWhtRate: Math.min(30, Math.max(0, Number(merged.defaultWhtRate ?? 3) || 0)),
+                    logoUrl: (merged.logoUrl || '').slice(0, 1000),
+                    watermarkUrl: (merged.watermarkUrl || '').slice(0, 1000),
+                    stampUrl: (merged.stampUrl || '').slice(0, 1000),
+                    signatureUrl: (merged.signatureUrl || '').slice(0, 1000),
+                    lineOaId: (merged.lineOaId || '@421khbew').trim().slice(0, 60),
+                    directorName: (merged.directorName || DEFAULT_COMPANY_PROFILE.directorName || 'นายสาธิต จันทร์ทนต์').trim().slice(0, 150),
                     showGraphics: next,
                     updatedBy: uid,
                     updatedAt: serverTimestamp(),
@@ -492,11 +525,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   return;
                 } catch (nestedErr) {
                   setShowGraphics(company.showGraphics ?? true);
-                  handleFirestoreError(nestedErr, OperationType.WRITE, 'settings/company_profile');
+                  logFirestoreError(nestedErr, OperationType.WRITE, 'settings/company_profile');
+                  const friendly = formatFriendlyAccountingError(nestedErr, {
+                    actionLabel: 'บันทึกการตั้งค่าการแสดงผลกราฟิก',
+                    targetCollection: 'settings',
+                  });
+                  toastError(friendly.title, friendly.message);
                 }
               } else {
                 setShowGraphics(company.showGraphics ?? true);
-                handleFirestoreError(error, OperationType.UPDATE, 'settings/company_profile');
+                logFirestoreError(error, OperationType.UPDATE, 'settings/company_profile');
+                const friendly = formatFriendlyAccountingError(error, {
+                  actionLabel: 'บันทึกการตั้งค่าการแสดงผลกราฟิก',
+                  targetCollection: 'settings',
+                });
+                toastError(friendly.title, friendly.message);
               }
             } finally {
               setSavingGraphics(false);

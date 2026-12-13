@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -30,7 +30,7 @@ import {
 import { formatFriendlyAccountingError } from '../utils/thaiErrorMessages';
 import {
   auditUrgentAndExpenseConsistency,
-  buildSanitizedUrgentRequestDoc,
+  safeUpdateUrgentRequestDoc,
 } from '../utils/urgentReconciliation';
 import { toastError, toastSuccess } from '../utils/swal';
 
@@ -129,25 +129,13 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
         if (first.collectionName === 'expenses') {
           await updateDoc(doc(db, 'expenses', first.docId), patch);
         } else if (first.urgentRequest) {
-          try {
-            await updateDoc(doc(db, 'urgent_requests', first.docId), patch);
-          } catch {
-            await setDoc(
-              doc(db, 'urgent_requests', first.docId),
-              buildSanitizedUrgentRequestDoc(first.urgentRequest, {
-                receiptUrl:
-                  typeof patch.receiptUrl === 'string'
-                    ? patch.receiptUrl
-                    : first.urgentRequest.receiptUrl,
-                extraPhotoUrl:
-                  typeof patch.extraPhotoUrl === 'string'
-                    ? patch.extraPhotoUrl
-                    : first.urgentRequest.extraPhotoUrl,
-                status: first.urgentRequest.status || 'pending_review',
-                updatedAt: serverTimestamp(),
-              })
-            );
-          }
+          await safeUpdateUrgentRequestDoc(first.docId, first.urgentRequest, {
+            status: first.urgentRequest.status || 'pending_review',
+            ...(typeof patch.receiptUrl === 'string' ? { receiptUrl: patch.receiptUrl } : {}),
+            ...(typeof patch.extraPhotoUrl === 'string'
+              ? { extraPhotoUrl: patch.extraPhotoUrl }
+              : {}),
+          });
         }
       } catch (err) {
         lastError = err;
@@ -192,22 +180,10 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
 
     for (const item of audit.matchedNeedsStatusSync) {
       try {
-        try {
-          await updateDoc(doc(db, 'urgent_requests', item.request.id), {
-            status: 'imported',
-            importedExpenseId: item.expense.id,
-            updatedAt: serverTimestamp(),
-          });
-        } catch {
-          await setDoc(
-            doc(db, 'urgent_requests', item.request.id),
-            buildSanitizedUrgentRequestDoc(item.request, {
-              status: 'imported',
-              importedExpenseId: item.expense.id,
-              updatedAt: serverTimestamp(),
-            })
-          );
-        }
+        await safeUpdateUrgentRequestDoc(item.request.id, item.request, {
+          status: 'imported',
+          importedExpenseId: item.expense.id,
+        });
         successCount += 1;
       } catch (err) {
         lastErr = err;

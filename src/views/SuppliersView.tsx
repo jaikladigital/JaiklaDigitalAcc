@@ -8,17 +8,19 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import { Layers, Pencil, Plus, Scale, Search, Star, Trash2, X } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db, logFirestoreError, OperationType } from '../firebase';
 import {
   Expense,
   FIELD_LIMITS,
   ServiceCategory,
   Supplier,
   clampString,
+  sanitizeTeamUids,
 } from '../types/accounting';
 import { formatTHB } from '../utils/formatters';
 import { confirmDelete, toastError, toastSuccess } from '../utils/swal';
 import { formatThaiLineBreaks } from '../utils/thaiText';
+import { formatFriendlyAccountingError } from '../utils/thaiErrorMessages';
 import { ThaiText } from '../components/ThaiText';
 import { ModalPortal } from '../components/ModalPortal';
 
@@ -161,7 +163,7 @@ export const SuppliersView: React.FC<SuppliersViewProps> = ({
       return;
     }
 
-    const activeTeam = Array.from(new Set([uid, ...teamUids])).slice(0, FIELD_LIMITS.maxTeamUids);
+    const activeTeam = sanitizeTeamUids(uid, teamUids);
 
     const payload = {
       name,
@@ -195,11 +197,16 @@ export const SuppliersView: React.FC<SuppliersViewProps> = ({
       }
       setShowSupplierModal(false);
     } catch (error) {
-      handleFirestoreError(
+      logFirestoreError(
         error,
         editingSupplier ? OperationType.UPDATE : OperationType.CREATE,
         'suppliers'
       );
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: editingSupplier ? 'อัปเดตข้อมูลซัพพลายเยอร์' : 'เพิ่มซัพพลายเยอร์ใหม่',
+        targetCollection: 'suppliers',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 
@@ -210,7 +217,12 @@ export const SuppliersView: React.FC<SuppliersViewProps> = ({
       await deleteDoc(doc(db, 'suppliers', s.id));
       toastSuccess('ลบซัพพลายเยอร์แล้ว');
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `suppliers/${s.id}`);
+      logFirestoreError(error, OperationType.DELETE, `suppliers/${s.id}`);
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: `ลบซัพพลายเยอร์ ${s.name}`,
+        targetCollection: 'suppliers',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 
@@ -225,7 +237,7 @@ export const SuppliersView: React.FC<SuppliersViewProps> = ({
       return;
     }
 
-    const activeTeam = Array.from(new Set([uid, ...teamUids])).slice(0, FIELD_LIMITS.maxTeamUids);
+    const activeTeam = sanitizeTeamUids(uid, teamUids);
 
     const payload = {
       name,
@@ -249,11 +261,16 @@ export const SuppliersView: React.FC<SuppliersViewProps> = ({
       }
       setShowCatModal(false);
     } catch (error) {
-      handleFirestoreError(
+      logFirestoreError(
         error,
         editingCat ? OperationType.UPDATE : OperationType.CREATE,
         'service_categories'
       );
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: editingCat ? 'อัปเดตประเภทบริการ' : 'เพิ่มประเภทบริการใหม่',
+        targetCollection: 'service_categories',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 
@@ -264,7 +281,12 @@ export const SuppliersView: React.FC<SuppliersViewProps> = ({
       await deleteDoc(doc(db, 'service_categories', c.id));
       toastSuccess('ลบประเภทบริการแล้ว');
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `service_categories/${c.id}`);
+      logFirestoreError(error, OperationType.DELETE, `service_categories/${c.id}`);
+      const friendly = formatFriendlyAccountingError(error, {
+        actionLabel: `ลบประเภทบริการ ${c.name}`,
+        targetCollection: 'service_categories',
+      });
+      toastError(friendly.title, friendly.message);
     }
   };
 

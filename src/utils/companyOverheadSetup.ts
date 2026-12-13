@@ -8,6 +8,7 @@ import {
   Project,
   ServiceCategory,
   clampString,
+  sanitizeTeamUids,
 } from '../types/accounting';
 import { getTodayISO } from './formatters';
 
@@ -197,9 +198,7 @@ export async function ensureCompanyOverheadInfrastructure(params: {
   createdCount: number;
 }> {
   const { uid, teamUids, company, customers, projects, categories } = params;
-  const activeTeam = Array.from(
-    new Set([uid, ...teamUids].filter((id) => typeof id === 'string' && id.trim().length > 0))
-  ).slice(0, FIELD_LIMITS.maxTeamUids);
+  const activeTeam = sanitizeTeamUids(uid, teamUids);
   let createdCount = 0;
 
   // 1. Ensure Internal Customer (verify it truly exists on server if cached locally)
@@ -208,13 +207,19 @@ export async function ensureCompanyOverheadInfrastructure(params: {
   let customerName = customer?.companyName || '';
 
   if (customerId) {
-    try {
-      const custSnap = await getDocFromServer(doc(db, 'customers', customerId));
-      if (!custSnap.exists()) {
-        customerId = '';
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(customerId)) {
+      customerId = '';
+    } else {
+      try {
+        const custSnap = await getDocFromServer(doc(db, 'customers', customerId));
+        if (!custSnap.exists()) {
+          customerId = '';
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (msg.includes('permission')) throw err;
+        // Keep cached ID if server read is temporarily unavailable
       }
-    } catch {
-      // Keep cached ID if server read is temporarily unavailable
     }
   }
 
@@ -243,12 +248,32 @@ export async function ensureCompanyOverheadInfrastructure(params: {
     createdCount += 1;
   }
 
-  // 2. Ensure Overhead Projects (Selling + Admin)
+  // 2. Ensure Overhead Projects (Selling + Admin), verifying cached IDs against the Firestore server
   const today = getTodayISO();
-  let sellingProject = projects.find((p) => detectOverheadProjectKind(p) === 'selling');
+  const safeCustomerName =
+    clampString(customerName, FIELD_LIMITS.companyName) ||
+    clampString(DEFAULT_COMPANY_PROFILE.companyNameTh, FIELD_LIMITS.companyName);
+
+  const sellingProject = projects.find((p) => detectOverheadProjectKind(p) === 'selling');
   let sellingProjectId = sellingProject?.id || '';
   let sellingProjectName =
     sellingProject?.eventName || OVERHEAD_PROJECT_PRESETS.selling.eventName;
+
+  if (sellingProjectId) {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(sellingProjectId)) {
+      sellingProjectId = '';
+    } else {
+      try {
+        const spSnap = await getDocFromServer(doc(db, 'projects', sellingProjectId));
+        if (!spSnap.exists()) {
+          sellingProjectId = '';
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (msg.includes('permission')) throw err;
+      }
+    }
+  }
 
   if (!sellingProjectId) {
     const preset = OVERHEAD_PROJECT_PRESETS.selling;
@@ -257,7 +282,7 @@ export async function ensureCompanyOverheadInfrastructure(params: {
       durationStart: today,
       durationEnd: `${today.slice(0, 4)}-12-31`,
       customerId,
-      customerName,
+      customerName: safeCustomerName,
       status: 'active',
       budgetLimit: 0,
       notes: preset.notes,
@@ -271,9 +296,25 @@ export async function ensureCompanyOverheadInfrastructure(params: {
     createdCount += 1;
   }
 
-  let adminProject = projects.find((p) => detectOverheadProjectKind(p) === 'admin');
+  const adminProject = projects.find((p) => detectOverheadProjectKind(p) === 'admin');
   let adminProjectId = adminProject?.id || '';
   let adminProjectName = adminProject?.eventName || OVERHEAD_PROJECT_PRESETS.admin.eventName;
+
+  if (adminProjectId) {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(adminProjectId)) {
+      adminProjectId = '';
+    } else {
+      try {
+        const apSnap = await getDocFromServer(doc(db, 'projects', adminProjectId));
+        if (!apSnap.exists()) {
+          adminProjectId = '';
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (msg.includes('permission')) throw err;
+      }
+    }
+  }
 
   if (!adminProjectId) {
     const preset = OVERHEAD_PROJECT_PRESETS.admin;
@@ -282,7 +323,7 @@ export async function ensureCompanyOverheadInfrastructure(params: {
       durationStart: today,
       durationEnd: `${today.slice(0, 4)}-12-31`,
       customerId,
-      customerName,
+      customerName: safeCustomerName,
       status: 'active',
       budgetLimit: 0,
       notes: preset.notes,

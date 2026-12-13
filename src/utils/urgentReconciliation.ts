@@ -1,4 +1,14 @@
-import { FieldValue, serverTimestamp, Timestamp } from 'firebase/firestore';
+import {
+  doc,
+  FieldValue,
+  getDoc,
+  getDocFromServer,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+} from 'firebase/firestore';
+import { db } from '../firebase';
 import {
   clampString,
   Expense,
@@ -229,6 +239,27 @@ export function auditUrgentAndExpenseConsistency(
   };
 }
 
+function coerceTimestamp(value: unknown): Timestamp | undefined {
+  if (!value) return undefined;
+  if (value instanceof Timestamp) return value;
+  const obj = value as { seconds?: unknown; nanoseconds?: unknown; toDate?: () => Date };
+  if (typeof obj.toDate === 'function') {
+    try {
+      return Timestamp.fromDate(obj.toDate());
+    } catch {
+      // ignore
+    }
+  }
+  if (typeof obj.seconds === 'number' && Number.isFinite(obj.seconds)) {
+    const ns =
+      typeof obj.nanoseconds === 'number' && Number.isFinite(obj.nanoseconds)
+        ? obj.nanoseconds
+        : 0;
+    return new Timestamp(obj.seconds, ns);
+  }
+  return undefined;
+}
+
 /**
  * Builds a complete, schema-compliant urgent_requests document payload for
  * sanitized fallback `setDoc` writes when an older document fails partial `updateDoc`.
@@ -255,13 +286,7 @@ export function buildSanitizedUrgentRequestDoc(
     lineId.length >= 1 || rawEmail.length >= 3 || phone.length >= 6;
 
   const createdAtValue =
-    overrideCreatedAt ||
-    (req.createdAt instanceof Timestamp
-      ? req.createdAt
-      : req.createdAt &&
-          typeof (req.createdAt as { seconds?: number }).seconds === 'number'
-        ? req.createdAt
-        : serverTimestamp());
+    overrideCreatedAt || coerceTimestamp(req.createdAt) || serverTimestamp();
 
   return {
     voucherNo: clampString(merged.voucherNo, 60) || 'URG-LEGACY',
@@ -313,4 +338,55 @@ export function buildSanitizedUrgentRequestDoc(
     createdAt: createdAtValue,
     updatedAt: overrideUpdatedAt,
   };
+}
+
+/**
+ * Updates an `urgent_requests` document safely:
+ * tries `updateDoc` first, and on schema-mismatch fallback reads the live server document
+ * to preserve its exact `createdAt` Timestamp before running sanitized `setDoc`.
+ */
+export async function safeUpdateUrgentRequestDoc(
+  reqId: string,
+  req: UrgentExpenseRequest,
+  patch: Omit<Partial<UrgentExpenseRequest>, 'createdAt' | 'updatedAt'> & {
+    status: UrgentRequestStatus;
+  }
+): Promise<void> {
+  const ref = doc(db, 'urgent_requests', reqId);
+  try {
+    await updateDoc(ref, {
+      ...patch,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (updateErr) {
+    let serverCreatedAt = coerceTimestamp(req.createdAt);
+    try {
+      const serverSnap = await getDocFromServer(ref);
+      if (serverSnap.exists()) {
+        serverCreatedAt = coerceTimestamp(serverSnap.data()?.createdAt) || serverCreatedAt;
+      }
+    } catch {
+      try {
+        const cacheSnap = await getDoc(ref);
+        if (cacheSnap.exists()) {
+          serverCreatedAt = coerceTimestamp(cacheSnap.data()?.createdAt) || serverCreatedAt;
+        }
+      } catch {
+        // Proceed with local createdAt if available
+      }
+    }
+
+    const sanitizedPayload = buildSanitizedUrgentRequestDoc(req, {
+      ...patch,
+      ...(serverCreatedAt ? { createdAt: serverCreatedAt } : {}),
+      updatedAt: serverTimestamp(),
+    });
+
+    try {
+      await setDoc(ref, sanitizedPayload);
+    } catch (setErr) {
+      void updateErr;
+      throw setErr;
+    }
+  }
 }

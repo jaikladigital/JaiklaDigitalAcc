@@ -447,3 +447,30 @@ export function clampString(value: unknown, maxBytes: number): string {
   }
   return out.trim();
 }
+
+export function sanitizeTeamUids(uid: string, teamUids?: unknown): string[] {
+  const isValid = (val: unknown): val is string =>
+    typeof val === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(val.trim());
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+
+  if (isValid(uid)) {
+    const cleanUid = uid.trim();
+    seen.add(cleanUid);
+    out.push(cleanUid);
+  }
+
+  if (Array.isArray(teamUids)) {
+    for (const item of teamUids) {
+      if (!isValid(item)) continue;
+      const clean = item.trim();
+      if (seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= FIELD_LIMITS.maxTeamUids) break;
+    }
+  }
+
+  return out;
+}

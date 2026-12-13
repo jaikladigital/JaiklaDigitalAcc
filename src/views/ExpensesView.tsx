@@ -54,6 +54,7 @@ import {
   VatTreatment,
   WhtFormType,
   clampString,
+  sanitizeTeamUids,
 } from '../types/accounting';
 import {
   formatShortDate,
@@ -72,11 +73,12 @@ import {
 } from '../utils/swal';
 import { formatThaiLineBreaks } from '../utils/thaiText';
 import {
+  compactExpenseCreatePayload,
   diagnoseExpensePermissionFailure,
   formatFriendlyAccountingError,
   validateExpensePayloadForRules,
 } from '../utils/thaiErrorMessages';
-import { buildSanitizedUrgentRequestDoc } from '../utils/urgentReconciliation';
+import { safeUpdateUrgentRequestDoc } from '../utils/urgentReconciliation';
 import { Wht50TawiModal } from '../components/Wht50TawiModal';
 import { EmergencyCashVoucherModal } from '../components/EmergencyCashVoucherModal';
 import {
@@ -431,7 +433,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     const cust = customers.find((c) => c.id === quickProjForm.customerId);
     if (!cust) return;
 
-    const activeTeam = Array.from(new Set([uid, ...teamUids])).slice(0, FIELD_LIMITS.maxTeamUids);
+    const activeTeam = sanitizeTeamUids(uid, teamUids);
 
     try {
       const refDoc = await addDoc(collection(db, 'projects'), {
@@ -671,13 +673,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     setFieldErrors({});
     if (!proj) return;
 
-    const sanitizedTeamUids = teamUids.filter(
-      (id): id is string => typeof id === 'string' && id.trim().length > 0
-    );
-    const activeTeam = Array.from(new Set([uid, ...sanitizedTeamUids])).slice(
-      0,
-      FIELD_LIMITS.maxTeamUids
-    );
+    const activeTeam = sanitizeTeamUids(uid, teamUids);
 
     const resolvedFormType: WhtFormType =
       computedWht > 0
@@ -742,10 +738,17 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         updatedAt: serverTimestamp(),
       };
 
-      const createOrUpdatePayload = {
+      const createPayload = compactExpenseCreatePayload({
         ...payload,
-        createdBy: editingExpense ? editingExpense.createdBy : uid,
-      };
+        createdBy: uid,
+        createdAt: serverTimestamp(),
+      });
+      const createOrUpdatePayload = editingExpense
+        ? {
+            ...payload,
+            createdBy: editingExpense.createdBy,
+          }
+        : createPayload;
       lastAttemptedPayload = createOrUpdatePayload;
 
       const ruleCheck = validateExpensePayloadForRules(createOrUpdatePayload, {
@@ -759,8 +762,12 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         return;
       }
 
-      const projSnap = await getDocFromServer(doc(db, 'projects', proj.id));
-      projectExistsInDb = projSnap.exists();
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(proj.id)) {
+        projectExistsInDb = false;
+      } else {
+        const projSnap = await getDocFromServer(doc(db, 'projects', proj.id));
+        projectExistsInDb = projSnap.exists();
+      }
       if (!projectExistsInDb) {
         toastError(
           'ไม่พบโปรเจกต์ปลายทางในฐานข้อมูล',
@@ -769,17 +776,43 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         return;
       }
 
-      if (editingExpense) {
-        await updateDoc(doc(db, 'expenses', editingExpense.id), payload);
-        toastSuccess('อัปเดตรายการรายจ่ายและยอด VAT เรียบร้อย');
-      } else {
-        await addDoc(collection(db, 'expenses'), {
-          ...payload,
-          createdBy: uid,
-          createdAt: serverTimestamp(),
-        });
-        toastSuccess('บันทึกรายจ่ายเข้าโปรเจกต์เรียบร้อย');
+      const performExpenseWrite = async () => {
+        if (editingExpense) {
+          await updateDoc(doc(db, 'expenses', editingExpense.id), payload);
+        } else {
+          await addDoc(collection(db, 'expenses'), {
+            ...createPayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      };
+
+      try {
+        await performExpenseWrite();
+      } catch (writeErr) {
+        const errCode = (writeErr as { code?: string })?.code || '';
+        const errMsg = writeErr instanceof Error ? writeErr.message : String(writeErr || '');
+        if (
+          (errCode === 'permission-denied' || errMsg.toLowerCase().includes('permission')) &&
+          auth.currentUser
+        ) {
+          try {
+            await auth.currentUser.getIdToken(true);
+            await performExpenseWrite();
+          } catch (retryErr) {
+            throw retryErr;
+          }
+        } else {
+          throw writeErr;
+        }
       }
+
+      toastSuccess(
+        editingExpense
+          ? 'อัปเดตรายการรายจ่ายและยอด VAT เรียบร้อย'
+          : 'บันทึกรายจ่ายเข้าโปรเจกต์เรียบร้อย'
+      );
       rememberVendorEntry({
         name: supplierName,
         taxId: form.supplierTaxId,
@@ -800,6 +833,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       const diagResult = lastAttemptedPayload
         ? await diagnoseExpensePermissionFailure(lastAttemptedPayload, {
             isUpdate: Boolean(editingExpense),
+            error,
           })
         : {};
       const friendly = formatFriendlyAccountingError(error, {
@@ -858,22 +892,10 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     try {
       await deleteDoc(doc(db, 'expenses', exp.id));
       if (linkedUrgent) {
-        try {
-          await updateDoc(doc(db, 'urgent_requests', linkedUrgent.id), {
-            status: 'pending_review',
-            importedExpenseId: '',
-            updatedAt: serverTimestamp(),
-          });
-        } catch {
-          await setDoc(
-            doc(db, 'urgent_requests', linkedUrgent.id),
-            buildSanitizedUrgentRequestDoc(linkedUrgent, {
-              status: 'pending_review',
-              importedExpenseId: '',
-              updatedAt: serverTimestamp(),
-            })
-          ).catch(() => {});
-        }
+        await safeUpdateUrgentRequestDoc(linkedUrgent.id, linkedUrgent, {
+          status: 'pending_review',
+          importedExpenseId: '',
+        }).catch(() => {});
       }
       toastSuccess('ลบรายการรายจ่ายเรียบร้อยแล้ว');
     } catch (error) {

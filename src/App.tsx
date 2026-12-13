@@ -15,7 +15,6 @@ import {
   query,
   serverTimestamp,
   setDoc,
-  updateDoc,
   where,
 } from 'firebase/firestore';
 import {
@@ -43,7 +42,7 @@ import {
   auth,
   db,
   googleProvider,
-  handleFirestoreError,
+  logFirestoreError,
   OperationType,
   testConnection,
 } from './firebase';
@@ -61,6 +60,7 @@ import {
   Supplier,
   UrgentExpenseRequest,
   UserProfile,
+  sanitizeTeamUids,
 } from './types/accounting';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FriendlyExpenseIconSVG, JaiklaLogoSVG } from './components/BrandAssets';
@@ -83,9 +83,9 @@ import { SettingsView } from './views/SettingsView';
 import { AnnualReportsView } from './views/AnnualReportsView';
 import { toastError, toastSuccess } from './utils/swal';
 import {
-  buildSanitizedUrgentRequestDoc,
   findMatchedExpenseForUrgentRequest,
   getEffectiveUrgentRequestStatus,
+  safeUpdateUrgentRequestDoc,
 } from './utils/urgentReconciliation';
 
 type ActiveTab =
@@ -264,7 +264,9 @@ function MainApp() {
           setUserProfile(snap.data() as UserProfile);
         }
       },
-      (err) => handleFirestoreError(err, OperationType.GET, `users/${user.uid}`)
+      (err) => {
+        logFirestoreError(err, OperationType.GET, `users/${user.uid}`);
+      }
     );
 
     const unsubSettings = onSnapshot(
@@ -282,7 +284,9 @@ function MainApp() {
           }
         }
       },
-      (err) => handleFirestoreError(err, OperationType.GET, 'settings/company_profile')
+      (err) => {
+        logFirestoreError(err, OperationType.GET, 'settings/company_profile');
+      }
     );
 
     const unsubCustomers = onSnapshot(
@@ -292,7 +296,9 @@ function MainApp() {
         rows.sort((a, b) => a.companyName.localeCompare(b.companyName, 'th'));
         setCustomers(rows);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'customers')
+      (err) => {
+        logFirestoreError(err, OperationType.LIST, 'customers');
+      }
     );
 
     const unsubCategories = onSnapshot(
@@ -305,7 +311,9 @@ function MainApp() {
         rows.sort((a, b) => a.name.localeCompare(b.name, 'th'));
         setCategories(rows);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'service_categories')
+      (err) => {
+        logFirestoreError(err, OperationType.LIST, 'service_categories');
+      }
     );
 
     const unsubSuppliers = onSnapshot(
@@ -315,7 +323,9 @@ function MainApp() {
         rows.sort((a, b) => a.name.localeCompare(b.name, 'th'));
         setSuppliers(rows);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'suppliers')
+      (err) => {
+        logFirestoreError(err, OperationType.LIST, 'suppliers');
+      }
     );
 
     const unsubProjects = onSnapshot(
@@ -325,7 +335,9 @@ function MainApp() {
         rows.sort((a, b) => a.eventName.localeCompare(b.eventName, 'th'));
         setProjects(rows);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'projects')
+      (err) => {
+        logFirestoreError(err, OperationType.LIST, 'projects');
+      }
     );
 
     const unsubDocs = onSnapshot(
@@ -338,7 +350,9 @@ function MainApp() {
         rows.sort((a, b) => (b.docDate || '').localeCompare(a.docDate || ''));
         setDocuments(rows);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'documents')
+      (err) => {
+        logFirestoreError(err, OperationType.LIST, 'documents');
+      }
     );
 
     const unsubExpenses = onSnapshot(
@@ -348,7 +362,9 @@ function MainApp() {
         rows.sort((a, b) => (b.paymentDate || '').localeCompare(a.paymentDate || ''));
         setExpenses(rows);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'expenses')
+      (err) => {
+        logFirestoreError(err, OperationType.LIST, 'expenses');
+      }
     );
 
     const unsubAnnualLedgers = onSnapshot(
@@ -361,7 +377,9 @@ function MainApp() {
         rows.sort((a, b) => (b.fiscalYearBe || 0) - (a.fiscalYearBe || 0));
         setAnnualLedgers(rows);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'annual_ledgers')
+      (err) => {
+        logFirestoreError(err, OperationType.LIST, 'annual_ledgers');
+      }
     );
 
     let unsubTeam: () => void = () => {};
@@ -384,7 +402,9 @@ function MainApp() {
           rows.sort((a, b) => (b.paymentDate || '').localeCompare(a.paymentDate || ''));
           setUrgentRequests(rows);
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'urgent_requests')
+        (err) => {
+          logFirestoreError(err, OperationType.LIST, 'urgent_requests');
+        }
       );
     }
 
@@ -403,12 +423,14 @@ function MainApp() {
     };
   }, [authReady, user, setShowGraphics]);
 
-  const teamUids = useMemo(() => {
-    const uids = new Set<string>();
-    if (user?.uid) uids.add(user.uid);
-    teamMembers.forEach((m) => uids.add(m.uid));
-    return Array.from(uids);
-  }, [user, teamMembers]);
+  const teamUids = useMemo(
+    () =>
+      sanitizeTeamUids(
+        user?.uid || '',
+        teamMembers.map((m) => m.uid)
+      ),
+    [user, teamMembers]
+  );
 
   const reconciledUrgentIdsRef = useRef<Set<string>>(new Set());
 
@@ -436,22 +458,12 @@ function MainApp() {
       const matched = findMatchedExpenseForUrgentRequest(req, expenses);
       if (!matched) return;
       reconciledUrgentIdsRef.current.add(req.id);
-      void updateDoc(doc(db, 'urgent_requests', req.id), {
+      void safeUpdateUrgentRequestDoc(req.id, req, {
         status: 'imported',
         importedExpenseId: matched.id,
-        updatedAt: serverTimestamp(),
-      }).catch(() =>
-        setDoc(
-          doc(db, 'urgent_requests', req.id),
-          buildSanitizedUrgentRequestDoc(req, {
-            status: 'imported',
-            importedExpenseId: matched.id,
-            updatedAt: serverTimestamp(),
-          })
-        ).catch((err) => {
-          console.warn('Could not reconcile urgent request status:', req.id, err);
-        })
-      );
+      }).catch((err) => {
+        console.warn('Could not reconcile urgent request status:', req.id, err);
+      });
     });
   }, [authReady, user, urgentRequests, expenses]);
 

@@ -16,7 +16,7 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
     }
 
     function isSignedIn() {
@@ -24,11 +24,13 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return request.auth != null && request.auth.token.email_verified == true;
     }
 
     function isEmailAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'jaikladigital@gmail.com';
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'jaikladigital@gmail.com';
     }
 
     function isAdmin() {
@@ -50,41 +52,36 @@ service cloud.firestore {
       return listVal is list && listVal.size() >= 1 && listVal.size() <= 30 && listVal[0] is string && request.auth.uid in listVal;
     }
 
-    function isOptionalString(data, key, maxLen) {
-      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
-    }
-
-    function isOptionalNumber(data, key) {
-      return !(key in data) || (data[key] is number);
-    }
-
     // 3. Entity Validation Blueprints
     function isValidUserProfile(data) {
-      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'createdAt', 'updatedAt'])
+      let k = data.keys();
+      return k.hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && k.hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 150
-        && isOptionalString(data, 'photoURL', 500)
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
         && data.role in ['admin', 'staff']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidAdminRecord(data) {
-      return data.keys().hasAll(['uid', 'email', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'email', 'createdAt'])
+      let k = data.keys();
+      return k.hasAll(['uid', 'email', 'createdAt'])
+        && k.hasOnly(['uid', 'email', 'createdAt'])
         && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
         && data.createdAt is timestamp;
     }
 
     function isValidCompanyProfile(data) {
-      return data.keys().hasAll([
+      let k = data.keys();
+      return k.hasAll([
           'companyNameTh', 'companyNameEn', 'taxId', 'address',
           'bankAccountNo', 'defaultVatRate', 'defaultWhtRate', 'updatedBy', 'updatedAt'
         ])
-        && data.keys().hasOnly([
+        && k.hasOnly([
           'companyNameTh', 'companyNameEn', 'taxId', 'branch', 'address', 'phone', 'email',
           'bankName', 'bankBranch', 'bankAccountNo', 'bankAccountName',
           'defaultVatRate', 'defaultWhtRate',
@@ -96,37 +93,38 @@ service cloud.firestore {
         && data.companyNameTh is string && data.companyNameTh.size() >= 1 && data.companyNameTh.size() <= 200
         && data.companyNameEn is string && data.companyNameEn.size() >= 1 && data.companyNameEn.size() <= 200
         && data.taxId is string && data.taxId.size() >= 10 && data.taxId.size() <= 30
-        && isOptionalString(data, 'branch', 100)
+        && (!('branch' in data) || (data.branch is string && data.branch.size() <= 100))
         && data.address is string && data.address.size() >= 1 && data.address.size() <= 500
-        && isOptionalString(data, 'phone', 100)
-        && isOptionalString(data, 'email', 150)
-        && isOptionalString(data, 'bankName', 150)
-        && isOptionalString(data, 'bankBranch', 150)
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 100))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 150))
+        && (!('bankName' in data) || (data.bankName is string && data.bankName.size() <= 150))
+        && (!('bankBranch' in data) || (data.bankBranch is string && data.bankBranch.size() <= 150))
         && data.bankAccountNo is string && data.bankAccountNo.size() >= 1 && data.bankAccountNo.size() <= 50
-        && isOptionalString(data, 'bankAccountName', 200)
+        && (!('bankAccountName' in data) || (data.bankAccountName is string && data.bankAccountName.size() <= 200))
         && data.defaultVatRate is number && data.defaultVatRate >= 0 && data.defaultVatRate <= 30
         && data.defaultWhtRate is number && data.defaultWhtRate >= 0 && data.defaultWhtRate <= 30
-        && isOptionalString(data, 'logoUrl', 1000)
-        && isOptionalString(data, 'watermarkUrl', 1000)
-        && isOptionalString(data, 'stampUrl', 1000)
-        && isOptionalString(data, 'signatureUrl', 1000)
-        && isOptionalString(data, 'lineOaId', 60)
-        && isOptionalString(data, 'directorName', 150)
-        && isOptionalNumber(data, 'registeredCapital')
-        && isOptionalString(data, 'dbdStatus', 120)
-        && isOptionalString(data, 'dbdObjective', 300)
-        && isOptionalString(data, 'lastDbdSyncAt', 60)
-        && isOptionalString(data, 'lastChangeSummary', 500)
+        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 1000))
+        && (!('watermarkUrl' in data) || (data.watermarkUrl is string && data.watermarkUrl.size() <= 1000))
+        && (!('stampUrl' in data) || (data.stampUrl is string && data.stampUrl.size() <= 1000))
+        && (!('signatureUrl' in data) || (data.signatureUrl is string && data.signatureUrl.size() <= 1000))
+        && (!('lineOaId' in data) || (data.lineOaId is string && data.lineOaId.size() <= 60))
+        && (!('directorName' in data) || (data.directorName is string && data.directorName.size() <= 150))
+        && (!('registeredCapital' in data) || data.registeredCapital is number)
+        && (!('dbdStatus' in data) || (data.dbdStatus is string && data.dbdStatus.size() <= 120))
+        && (!('dbdObjective' in data) || (data.dbdObjective is string && data.dbdObjective.size() <= 300))
+        && (!('lastDbdSyncAt' in data) || (data.lastDbdSyncAt is string && data.lastDbdSyncAt.size() <= 60))
+        && (!('lastChangeSummary' in data) || (data.lastChangeSummary is string && data.lastChangeSummary.size() <= 500))
         && (!('showGraphics' in data) || data.showGraphics is bool)
         && data.updatedBy is string && data.updatedBy.size() <= 128
         && data.updatedAt is timestamp;
     }
 
     function isValidServiceCategory(data) {
-      return data.keys().hasAll(['name', 'defaultWhtRate', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['name', 'description', 'defaultWhtRate', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
+      let k = data.keys();
+      return k.hasAll(['name', 'defaultWhtRate', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
+        && k.hasOnly(['name', 'description', 'defaultWhtRate', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 150
-        && isOptionalString(data, 'description', 500)
+        && (!('description' in data) || (data.description is string && data.description.size() <= 500))
         && data.defaultWhtRate is number && data.defaultWhtRate >= 0 && data.defaultWhtRate <= 30
         && isValidId(data.createdBy)
         && isValidTeamList(data.teamUids)
@@ -135,16 +133,17 @@ service cloud.firestore {
     }
 
     function isValidCustomer(data) {
-      return data.keys().hasAll(['companyName', 'address', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['companyName', 'taxId', 'branch', 'address', 'contactName', 'phone', 'email', 'notes', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
+      let k = data.keys();
+      return k.hasAll(['companyName', 'address', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
+        && k.hasOnly(['companyName', 'taxId', 'branch', 'address', 'contactName', 'phone', 'email', 'notes', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
         && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 250
-        && isOptionalString(data, 'taxId', 30)
-        && isOptionalString(data, 'branch', 100)
+        && (!('taxId' in data) || (data.taxId is string && data.taxId.size() <= 30))
+        && (!('branch' in data) || (data.branch is string && data.branch.size() <= 100))
         && data.address is string && data.address.size() >= 1 && data.address.size() <= 600
-        && isOptionalString(data, 'contactName', 150)
-        && isOptionalString(data, 'phone', 60)
-        && isOptionalString(data, 'email', 150)
-        && isOptionalString(data, 'notes', 1000)
+        && (!('contactName' in data) || (data.contactName is string && data.contactName.size() <= 150))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 60))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 150))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
         && isValidId(data.createdBy)
         && isValidTeamList(data.teamUids)
         && data.createdAt is timestamp
@@ -152,21 +151,22 @@ service cloud.firestore {
     }
 
     function isValidSupplier(data) {
-      return data.keys().hasAll(['name', 'entityType', 'categoryId', 'baseRate', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['name', 'taxId', 'entityType', 'address', 'contactName', 'phone', 'email', 'categoryId', 'categoryName', 'baseRate', 'unit', 'rating', 'notes', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
+      let k = data.keys();
+      return k.hasAll(['name', 'entityType', 'categoryId', 'baseRate', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
+        && k.hasOnly(['name', 'taxId', 'entityType', 'address', 'contactName', 'phone', 'email', 'categoryId', 'categoryName', 'baseRate', 'unit', 'rating', 'notes', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 250
-        && isOptionalString(data, 'taxId', 30)
+        && (!('taxId' in data) || (data.taxId is string && data.taxId.size() <= 30))
         && data.entityType in ['corporate', 'individual']
-        && isOptionalString(data, 'address', 600)
-        && isOptionalString(data, 'contactName', 150)
-        && isOptionalString(data, 'phone', 60)
-        && isOptionalString(data, 'email', 150)
+        && (!('address' in data) || (data.address is string && data.address.size() <= 600))
+        && (!('contactName' in data) || (data.contactName is string && data.contactName.size() <= 150))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 60))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 150))
         && isValidId(data.categoryId)
-        && isOptionalString(data, 'categoryName', 150)
+        && (!('categoryName' in data) || (data.categoryName is string && data.categoryName.size() <= 150))
         && data.baseRate is number && data.baseRate >= 0
-        && isOptionalString(data, 'unit', 60)
-        && isOptionalNumber(data, 'rating')
-        && isOptionalString(data, 'notes', 1000)
+        && (!('unit' in data) || (data.unit is string && data.unit.size() <= 60))
+        && (!('rating' in data) || data.rating is number)
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
         && isValidId(data.createdBy)
         && isValidTeamList(data.teamUids)
         && data.createdAt is timestamp
@@ -174,16 +174,17 @@ service cloud.firestore {
     }
 
     function isValidProject(data) {
-      return data.keys().hasAll(['eventName', 'customerId', 'status', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['eventName', 'durationStart', 'durationEnd', 'customerId', 'customerName', 'status', 'budgetLimit', 'notes', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
+      let k = data.keys();
+      return k.hasAll(['eventName', 'customerId', 'status', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
+        && k.hasOnly(['eventName', 'durationStart', 'durationEnd', 'customerId', 'customerName', 'status', 'budgetLimit', 'notes', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'])
         && data.eventName is string && data.eventName.size() >= 1 && data.eventName.size() <= 250
-        && isOptionalString(data, 'durationStart', 30)
-        && isOptionalString(data, 'durationEnd', 30)
+        && (!('durationStart' in data) || (data.durationStart is string && data.durationStart.size() <= 30))
+        && (!('durationEnd' in data) || (data.durationEnd is string && data.durationEnd.size() <= 30))
         && isValidId(data.customerId)
-        && isOptionalString(data, 'customerName', 250)
+        && (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 250))
         && data.status in ['active', 'completed', 'cancelled']
-        && isOptionalNumber(data, 'budgetLimit')
-        && isOptionalString(data, 'notes', 1000)
+        && (!('budgetLimit' in data) || data.budgetLimit is number)
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
         && isValidId(data.createdBy)
         && isValidTeamList(data.teamUids)
         && data.createdAt is timestamp
@@ -191,13 +192,14 @@ service cloud.firestore {
     }
 
     function isValidAccountingDocument(data) {
-      return data.keys().hasAll([
+      let k = data.keys();
+      return k.hasAll([
           'type', 'docNumber', 'docDate', 'copyType', 'eventName', 'customerId',
           'customerSnapshot', 'items', 'subtotal', 'vatEnabled', 'vatRate', 'vatAmount',
           'whtEnabled', 'whtRate', 'whtAmount', 'grandTotal', 'netPayable', 'status',
           'createdBy', 'teamUids', 'createdAt', 'updatedAt'
         ])
-        && data.keys().hasOnly([
+        && k.hasOnly([
           'type', 'docNumber', 'docDate', 'dueDate', 'copyType', 'refDocId', 'refDocNumber',
           'installmentInfo', 'projectId', 'eventName', 'durationText', 'customerId', 'customerEntityType',
           'customerSnapshot', 'items', 'subtotal', 'vatEnabled', 'vatRate', 'vatAmount',
@@ -211,14 +213,14 @@ service cloud.firestore {
         && data.type in ['QT', 'INV', 'REC']
         && data.docNumber is string && data.docNumber.size() >= 1 && data.docNumber.size() <= 60
         && data.docDate is string && data.docDate.size() >= 1 && data.docDate.size() <= 30
-        && isOptionalString(data, 'dueDate', 30)
+        && (!('dueDate' in data) || (data.dueDate is string && data.dueDate.size() <= 30))
         && data.copyType in ['original', 'copy']
-        && isOptionalString(data, 'refDocId', 128)
-        && isOptionalString(data, 'refDocNumber', 60)
+        && (!('refDocId' in data) || (data.refDocId is string && data.refDocId.size() <= 128))
+        && (!('refDocNumber' in data) || (data.refDocNumber is string && data.refDocNumber.size() <= 60))
         && (!('installmentInfo' in data) || data.installmentInfo is map)
-        && isOptionalString(data, 'projectId', 128)
+        && (!('projectId' in data) || (data.projectId is string && data.projectId.size() <= 128))
         && data.eventName is string && data.eventName.size() >= 1 && data.eventName.size() <= 250
-        && isOptionalString(data, 'durationText', 120)
+        && (!('durationText' in data) || (data.durationText is string && data.durationText.size() <= 120))
         && isValidId(data.customerId)
         && (!('customerEntityType' in data) || data.customerEntityType in ['corporate', 'individual'])
         && data.customerSnapshot is map
@@ -232,23 +234,23 @@ service cloud.firestore {
         && data.whtAmount is number && data.whtAmount >= 0
         && data.grandTotal is number && data.grandTotal >= 0
         && data.netPayable is number && data.netPayable >= 0
-        && isOptionalString(data, 'thaiBahtText', 400)
-        && isOptionalString(data, 'notesRed', 1500)
-        && isOptionalString(data, 'termsText', 2000)
+        && (!('thaiBahtText' in data) || (data.thaiBahtText is string && data.thaiBahtText.size() <= 400))
+        && (!('notesRed' in data) || (data.notesRed is string && data.notesRed.size() <= 1500))
+        && (!('termsText' in data) || (data.termsText is string && data.termsText.size() <= 2000))
         && (!('paymentMethod' in data) || data.paymentMethod in ['transfer', 'cheque', 'cash', 'other'])
-        && isOptionalString(data, 'paymentBank', 150)
-        && isOptionalString(data, 'paymentChequeNo', 100)
-        && isOptionalString(data, 'paymentDate', 30)
+        && (!('paymentBank' in data) || (data.paymentBank is string && data.paymentBank.size() <= 150))
+        && (!('paymentChequeNo' in data) || (data.paymentChequeNo is string && data.paymentChequeNo.size() <= 100))
+        && (!('paymentDate' in data) || (data.paymentDate is string && data.paymentDate.size() <= 30))
         && (!('watermarkConfig' in data) || data.watermarkConfig is map)
         && (!('showStamp' in data) || data.showStamp is bool)
         && (!('showSignature' in data) || data.showSignature is bool)
         && data.status in ['draft', 'issued', 'approved', 'paid', 'cancelled']
         && (!('issueMode' in data) || data.issueMode in ['normal', 'backdated', 'advance', 'special'])
-        && isOptionalString(data, 'specialDeliveryDate', 30)
+        && (!('specialDeliveryDate' in data) || (data.specialDeliveryDate is string && data.specialDeliveryDate.size() <= 30))
         && (!('revisionNumber' in data) || (data.revisionNumber is number && data.revisionNumber >= 0 && data.revisionNumber <= 99))
-        && isOptionalString(data, 'specialCaseReason', 500)
+        && (!('specialCaseReason' in data) || (data.specialCaseReason is string && data.specialCaseReason.size() <= 500))
         && (!('showSpecialNoteOnPdf' in data) || data.showSpecialNoteOnPdf is bool)
-        && isOptionalString(data, 'lastEditedBy', 150)
+        && (!('lastEditedBy' in data) || (data.lastEditedBy is string && data.lastEditedBy.size() <= 150))
         && isValidId(data.createdBy)
         && isValidTeamList(data.teamUids)
         && data.createdAt is timestamp
@@ -256,12 +258,13 @@ service cloud.firestore {
     }
 
     function isValidExpense(data) {
-      return data.keys().hasAll([
+      let k = data.keys();
+      return k.hasAll([
           'projectId', 'eventName', 'supplierName', 'description', 'amount',
           'vatRate', 'vatAmount', 'whtRate', 'whtAmount', 'netPaid',
           'paymentDate', 'monthYear', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'
         ])
-        && data.keys().hasOnly([
+        && k.hasOnly([
           'projectId', 'eventName', 'supplierId', 'supplierName', 'supplierTaxId', 'supplierAddress',
           'payeeEntityType', 'whtFormType', 'whtIncomeCode',
           'categoryId', 'categoryName', 'description', 'amount', 'vatRate', 'vatAmount',
@@ -275,46 +278,46 @@ service cloud.firestore {
         ])
         && isValidId(data.projectId)
         && data.eventName is string && data.eventName.size() >= 1 && data.eventName.size() <= 250
-        && isOptionalString(data, 'supplierId', 128)
+        && (!('supplierId' in data) || (data.supplierId is string && data.supplierId.size() <= 128))
         && data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 250
-        && isOptionalString(data, 'supplierTaxId', 30)
-        && isOptionalString(data, 'supplierAddress', 600)
+        && (!('supplierTaxId' in data) || (data.supplierTaxId is string && data.supplierTaxId.size() <= 30))
+        && (!('supplierAddress' in data) || (data.supplierAddress is string && data.supplierAddress.size() <= 600))
         && (!('payeeEntityType' in data) || data.payeeEntityType in ['corporate', 'individual'])
         && (!('whtFormType' in data) || data.whtFormType in ['PND3', 'PND53', 'PND1', 'NONE'])
-        && isOptionalString(data, 'whtIncomeCode', 60)
-        && isOptionalString(data, 'categoryId', 128)
-        && isOptionalString(data, 'categoryName', 150)
+        && (!('whtIncomeCode' in data) || (data.whtIncomeCode is string && data.whtIncomeCode.size() <= 60))
+        && (!('categoryId' in data) || (data.categoryId is string && data.categoryId.size() <= 128))
+        && (!('categoryName' in data) || (data.categoryName is string && data.categoryName.size() <= 150))
         && data.description is string && data.description.size() >= 1 && data.description.size() <= 500
         && data.amount is number && data.amount >= 0
         && data.vatRate is number && data.vatRate >= 0 && data.vatRate <= 30
         && data.vatAmount is number && data.vatAmount >= 0
         && (!('vatTreatment' in data) || data.vatTreatment in ['none', 'deductible', 'non_deductible'])
-        && isOptionalNumber(data, 'preVatBaseAmount')
-        && isOptionalNumber(data, 'nonDeductibleVatAmount')
+        && (!('preVatBaseAmount' in data) || data.preVatBaseAmount is number)
+        && (!('nonDeductibleVatAmount' in data) || data.nonDeductibleVatAmount is number)
         && data.whtRate is number && data.whtRate >= 0 && data.whtRate <= 30
         && data.whtAmount is number && data.whtAmount >= 0
         && data.netPaid is number && data.netPaid >= 0
         && data.paymentDate is string && data.paymentDate.size() >= 8 && data.paymentDate.size() <= 30
-        && data.monthYear is string && data.monthYear.matches('^\\d{4}-\\d{2}$')
-        && isOptionalString(data, 'receiptUrl', 60000)
-        && isOptionalString(data, 'extraPhotoUrl', 60000)
-        && isOptionalString(data, 'scanFileUrl', 2000)
-        && isOptionalString(data, 'scanFileName', 250)
-        && isOptionalString(data, 'scanFileType', 100)
-        && isOptionalNumber(data, 'scanPageCount')
-        && isOptionalNumber(data, 'scanFileSizeBytes')
-        && isOptionalString(data, 'wht50TawiNo', 60)
+        && data.monthYear is string && data.monthYear.matches('^[0-9]{4}-[0-9]{2}$')
+        && (!('receiptUrl' in data) || (data.receiptUrl is string && data.receiptUrl.size() <= 60000))
+        && (!('extraPhotoUrl' in data) || (data.extraPhotoUrl is string && data.extraPhotoUrl.size() <= 60000))
+        && (!('scanFileUrl' in data) || (data.scanFileUrl is string && data.scanFileUrl.size() <= 2000))
+        && (!('scanFileName' in data) || (data.scanFileName is string && data.scanFileName.size() <= 250))
+        && (!('scanFileType' in data) || (data.scanFileType is string && data.scanFileType.size() <= 100))
+        && (!('scanPageCount' in data) || data.scanPageCount is number)
+        && (!('scanFileSizeBytes' in data) || data.scanFileSizeBytes is number)
+        && (!('wht50TawiNo' in data) || (data.wht50TawiNo is string && data.wht50TawiNo.size() <= 60))
         && (!('wht50TawiIssued' in data) || data.wht50TawiIssued is bool)
-        && isOptionalString(data, 'incomeType50Tawi', 200)
+        && (!('incomeType50Tawi' in data) || (data.incomeType50Tawi is string && data.incomeType50Tawi.size() <= 200))
         && (!('isEmergencyCash' in data) || data.isEmergencyCash is bool)
-        && isOptionalString(data, 'emergencyVoucherNo', 60)
+        && (!('emergencyVoucherNo' in data) || (data.emergencyVoucherNo is string && data.emergencyVoucherNo.size() <= 60))
         && (!('payerType' in data) || data.payerType in ['employee', 'supplier'])
-        && isOptionalString(data, 'payerName', 250)
-        && isOptionalString(data, 'payerPhone', 60)
-        && isOptionalString(data, 'urgencyReason', 500)
+        && (!('payerName' in data) || (data.payerName is string && data.payerName.size() <= 250))
+        && (!('payerPhone' in data) || (data.payerPhone is string && data.payerPhone.size() <= 60))
+        && (!('urgencyReason' in data) || (data.urgencyReason is string && data.urgencyReason.size() <= 500))
         && (!('emergencyStatus' in data) || data.emergencyStatus in ['pending_reimburse', 'approved', 'reimbursed'])
-        && isOptionalString(data, 'lineNotifiedAt', 50)
-        && isOptionalString(data, 'lineNotifyChannel', 50)
+        && (!('lineNotifiedAt' in data) || (data.lineNotifiedAt is string && data.lineNotifiedAt.size() <= 50))
+        && (!('lineNotifyChannel' in data) || (data.lineNotifyChannel is string && data.lineNotifyChannel.size() <= 50))
         && isValidId(data.createdBy)
         && isValidTeamList(data.teamUids)
         && data.createdAt is timestamp
@@ -322,12 +325,13 @@ service cloud.firestore {
     }
 
     function isValidAnnualLedger(data) {
-      return data.keys().hasAll([
+      let k = data.keys();
+      return k.hasAll([
           'fiscalYearBe', 'fiscalYearCe', 'dataSourceMode', 'cashOnHand', 'cashAtBank',
           'paidUpCapital', 'serviceRevenue', 'costOfServices', 'adminExpenses',
           'registrationNumber', 'directorName', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'
         ])
-        && data.keys().hasOnly([
+        && k.hasOnly([
           'fiscalYearBe', 'fiscalYearCe', 'dataSourceMode',
           'cashOnHand', 'cashAtBank', 'tradeReceivables', 'accruedInterestReceivable',
           'withholdingTaxAsset', 'revenueDeptReceivable', 'prepaidExpenses',
@@ -350,52 +354,52 @@ service cloud.firestore {
         && data.dataSourceMode in ['audited', 'live_sync']
         && data.cashOnHand is number
         && data.cashAtBank is number
-        && isOptionalNumber(data, 'tradeReceivables')
-        && isOptionalNumber(data, 'accruedInterestReceivable')
-        && isOptionalNumber(data, 'withholdingTaxAsset')
-        && isOptionalNumber(data, 'revenueDeptReceivable')
-        && isOptionalNumber(data, 'prepaidExpenses')
-        && isOptionalNumber(data, 'workInProgress')
-        && isOptionalNumber(data, 'otherCurrentAssets')
-        && isOptionalNumber(data, 'relatedPartyLoan')
-        && isOptionalNumber(data, 'equipmentToolsCost')
-        && isOptionalNumber(data, 'equipmentToolsAccumDep')
-        && isOptionalNumber(data, 'equipmentToolsDepYear')
-        && isOptionalNumber(data, 'equipmentOfficeCost')
-        && isOptionalNumber(data, 'equipmentOfficeAccumDep')
-        && isOptionalNumber(data, 'equipmentOfficeDepYear')
-        && isOptionalNumber(data, 'tradePayables')
-        && isOptionalNumber(data, 'unearnedRevenue')
-        && isOptionalNumber(data, 'customerDeposits')
-        && isOptionalNumber(data, 'accruedExpenses')
-        && isOptionalNumber(data, 'withholdingTaxPayable')
-        && isOptionalNumber(data, 'otherCurrentLiabilities')
-        && isOptionalNumber(data, 'registeredCapitalShares')
-        && isOptionalNumber(data, 'parValuePerShare')
+        && (!('tradeReceivables' in data) || data.tradeReceivables is number)
+        && (!('accruedInterestReceivable' in data) || data.accruedInterestReceivable is number)
+        && (!('withholdingTaxAsset' in data) || data.withholdingTaxAsset is number)
+        && (!('revenueDeptReceivable' in data) || data.revenueDeptReceivable is number)
+        && (!('prepaidExpenses' in data) || data.prepaidExpenses is number)
+        && (!('workInProgress' in data) || data.workInProgress is number)
+        && (!('otherCurrentAssets' in data) || data.otherCurrentAssets is number)
+        && (!('relatedPartyLoan' in data) || data.relatedPartyLoan is number)
+        && (!('equipmentToolsCost' in data) || data.equipmentToolsCost is number)
+        && (!('equipmentToolsAccumDep' in data) || data.equipmentToolsAccumDep is number)
+        && (!('equipmentToolsDepYear' in data) || data.equipmentToolsDepYear is number)
+        && (!('equipmentOfficeCost' in data) || data.equipmentOfficeCost is number)
+        && (!('equipmentOfficeAccumDep' in data) || data.equipmentOfficeAccumDep is number)
+        && (!('equipmentOfficeDepYear' in data) || data.equipmentOfficeDepYear is number)
+        && (!('tradePayables' in data) || data.tradePayables is number)
+        && (!('unearnedRevenue' in data) || data.unearnedRevenue is number)
+        && (!('customerDeposits' in data) || data.customerDeposits is number)
+        && (!('accruedExpenses' in data) || data.accruedExpenses is number)
+        && (!('withholdingTaxPayable' in data) || data.withholdingTaxPayable is number)
+        && (!('otherCurrentLiabilities' in data) || data.otherCurrentLiabilities is number)
+        && (!('registeredCapitalShares' in data) || data.registeredCapitalShares is number)
+        && (!('parValuePerShare' in data) || data.parValuePerShare is number)
         && data.paidUpCapital is number && data.paidUpCapital >= 0
-        && isOptionalNumber(data, 'retainedEarningsOpening')
+        && (!('retainedEarningsOpening' in data) || data.retainedEarningsOpening is number)
         && data.serviceRevenue is number
-        && isOptionalNumber(data, 'otherIncome')
+        && (!('otherIncome' in data) || data.otherIncome is number)
         && data.costOfServices is number
-        && isOptionalNumber(data, 'sellingExpenses')
+        && (!('sellingExpenses' in data) || data.sellingExpenses is number)
         && data.adminExpenses is number
-        && isOptionalNumber(data, 'incomeTaxExpense')
+        && (!('incomeTaxExpense' in data) || data.incomeTaxExpense is number)
         && data.registrationNumber is string && data.registrationNumber.size() >= 1 && data.registrationNumber.size() <= 40
-        && isOptionalString(data, 'registrationDateTh', 80)
-        && isOptionalString(data, 'businessAddress', 500)
+        && (!('registrationDateTh' in data) || (data.registrationDateTh is string && data.registrationDateTh.size() <= 80))
+        && (!('businessAddress' in data) || (data.businessAddress is string && data.businessAddress.size() <= 500))
         && data.directorName is string && data.directorName.size() >= 1 && data.directorName.size() <= 150
-        && isOptionalString(data, 'cpaFirmName', 200)
-        && isOptionalString(data, 'cpaAuditorName', 150)
-        && isOptionalString(data, 'cpaLicenseNo', 60)
-        && isOptionalString(data, 'auditDateTh', 80)
-        && isOptionalString(data, 'agmMeetingNo', 40)
-        && isOptionalString(data, 'agmDateTh', 80)
+        && (!('cpaFirmName' in data) || (data.cpaFirmName is string && data.cpaFirmName.size() <= 200))
+        && (!('cpaAuditorName' in data) || (data.cpaAuditorName is string && data.cpaAuditorName.size() <= 150))
+        && (!('cpaLicenseNo' in data) || (data.cpaLicenseNo is string && data.cpaLicenseNo.size() <= 60))
+        && (!('auditDateTh' in data) || (data.auditDateTh is string && data.auditDateTh.size() <= 80))
+        && (!('agmMeetingNo' in data) || (data.agmMeetingNo is string && data.agmMeetingNo.size() <= 40))
+        && (!('agmDateTh' in data) || (data.agmDateTh is string && data.agmDateTh.size() <= 80))
         && (!('dbdSubmitted' in data) || data.dbdSubmitted is bool)
         && (!('rdPnd50Submitted' in data) || data.rdPnd50Submitted is bool)
         && (!('rdPnd51Submitted' in data) || data.rdPnd51Submitted is bool)
-        && isOptionalNumber(data, 'taxLossCarryforward5Yr')
-        && isOptionalNumber(data, 'taxNonDeductibleAddBack')
-        && isOptionalString(data, 'notesSummary', 1500)
+        && (!('taxLossCarryforward5Yr' in data) || data.taxLossCarryforward5Yr is number)
+        && (!('taxNonDeductibleAddBack' in data) || data.taxNonDeductibleAddBack is number)
+        && (!('notesSummary' in data) || (data.notesSummary is string && data.notesSummary.size() <= 1500))
         && isValidId(data.createdBy)
         && isValidTeamList(data.teamUids)
         && data.createdAt is timestamp
@@ -403,13 +407,14 @@ service cloud.firestore {
     }
 
     function isValidUrgentRequest(data) {
-      return data.keys().hasAll([
+      let k = data.keys();
+      return k.hasAll([
           'voucherNo', 'payerType', 'payerName', 'submitterLineId', 'submitterEmail',
           'submitterPhone', 'projectName', 'description', 'amount', 'vatRate',
           'vatAmount', 'whtRate', 'whtAmount', 'netPaid', 'paymentDate', 'status',
           'createdAt', 'updatedAt'
         ])
-        && data.keys().hasOnly([
+        && k.hasOnly([
           'voucherNo', 'payerType', 'payerName', 'submitterLineId', 'submitterEmail',
           'submitterPhone', 'projectName', 'vendorName', 'vendorTaxId', 'description',
           'urgencyReason', 'amount', 'vatRate', 'vatAmount', 'vatTreatment', 'whtRate', 'whtAmount',
@@ -425,10 +430,10 @@ service cloud.firestore {
         && data.submitterPhone is string && data.submitterPhone.size() <= 60
         && (data.submitterLineId.size() >= 1 || data.submitterEmail.size() >= 3 || data.submitterPhone.size() >= 6)
         && data.projectName is string && data.projectName.size() >= 1 && data.projectName.size() <= 250
-        && isOptionalString(data, 'vendorName', 250)
-        && isOptionalString(data, 'vendorTaxId', 30)
+        && (!('vendorName' in data) || (data.vendorName is string && data.vendorName.size() <= 250))
+        && (!('vendorTaxId' in data) || (data.vendorTaxId is string && data.vendorTaxId.size() <= 30))
         && data.description is string && data.description.size() >= 1 && data.description.size() <= 500
-        && isOptionalString(data, 'urgencyReason', 500)
+        && (!('urgencyReason' in data) || (data.urgencyReason is string && data.urgencyReason.size() <= 500))
         && data.amount is number && data.amount >= 0 && data.amount <= 50000000
         && data.vatRate is number && data.vatRate >= 0 && data.vatRate <= 30
         && data.vatAmount is number && data.vatAmount >= 0
@@ -437,13 +442,13 @@ service cloud.firestore {
         && data.whtAmount is number && data.whtAmount >= 0
         && data.netPaid is number && data.netPaid >= 0 && data.netPaid <= 50000000
         && data.paymentDate is string && data.paymentDate.size() >= 8 && data.paymentDate.size() <= 30
-        && isOptionalString(data, 'receiptUrl', 60000)
-        && isOptionalString(data, 'extraPhotoUrl', 60000)
+        && (!('receiptUrl' in data) || (data.receiptUrl is string && data.receiptUrl.size() <= 60000))
+        && (!('extraPhotoUrl' in data) || (data.extraPhotoUrl is string && data.extraPhotoUrl.size() <= 60000))
         && data.status in ['pending_review', 'approved', 'imported', 'rejected']
-        && isOptionalString(data, 'importedExpenseId', 128)
-        && isOptionalString(data, 'lineNotifiedAt', 50)
-        && isOptionalString(data, 'lineNotifyChannel', 50)
-        && isOptionalString(data, 'reviewNotes', 500)
+        && (!('importedExpenseId' in data) || (data.importedExpenseId is string && data.importedExpenseId.size() <= 128))
+        && (!('lineNotifiedAt' in data) || (data.lineNotifiedAt is string && data.lineNotifiedAt.size() <= 50))
+        && (!('lineNotifyChannel' in data) || (data.lineNotifyChannel is string && data.lineNotifyChannel.size() <= 50))
+        && (!('reviewNotes' in data) || (data.reviewNotes is string && data.reviewNotes.size() <= 500))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -504,7 +509,7 @@ service cloud.firestore {
     }
 
     match /service_categories/{categoryId} {
-      allow get: if isValidId(categoryId) && (isAdmin() || isTeamMember(existing()));
+      allow get: if isValidId(categoryId) && (isAdmin() || (resource != null && isTeamMember(existing())));
       allow list: if isVerifiedUser() && (isEmailAdmin() || existing().createdBy == request.auth.uid || request.auth.uid in existing().teamUids);
       allow create: if isValidId(categoryId)
         && isVerifiedUser()
@@ -529,7 +534,7 @@ service cloud.firestore {
     }
 
     match /customers/{customerId} {
-      allow get: if isValidId(customerId) && (isAdmin() || isTeamMember(existing()));
+      allow get: if isValidId(customerId) && (isAdmin() || (resource != null && isTeamMember(existing())));
       allow list: if isVerifiedUser() && (isEmailAdmin() || existing().createdBy == request.auth.uid || request.auth.uid in existing().teamUids);
       allow create: if isValidId(customerId)
         && isVerifiedUser()
@@ -554,7 +559,7 @@ service cloud.firestore {
     }
 
     match /suppliers/{supplierId} {
-      allow get: if isValidId(supplierId) && (isAdmin() || isTeamMember(existing()));
+      allow get: if isValidId(supplierId) && (isAdmin() || (resource != null && isTeamMember(existing())));
       allow list: if isVerifiedUser() && (isEmailAdmin() || existing().createdBy == request.auth.uid || request.auth.uid in existing().teamUids);
       allow create: if isValidId(supplierId)
         && isVerifiedUser()
@@ -580,7 +585,7 @@ service cloud.firestore {
     }
 
     match /projects/{projectId} {
-      allow get: if isValidId(projectId) && (isAdmin() || isTeamMember(existing()));
+      allow get: if isValidId(projectId) && (isAdmin() || (resource != null && isTeamMember(existing())));
       allow list: if isVerifiedUser() && (isEmailAdmin() || existing().createdBy == request.auth.uid || request.auth.uid in existing().teamUids);
       allow create: if isValidId(projectId)
         && isVerifiedUser()
@@ -607,126 +612,86 @@ service cloud.firestore {
     }
 
     match /documents/{docId} {
-      allow get: if isValidId(docId) && (isAdmin() || isTeamMember(existing()));
-      allow list: if isVerifiedUser() && (isEmailAdmin() || existing().createdBy == request.auth.uid || request.auth.uid in existing().teamUids);
+      allow get: if isValidId(docId) && (isAdmin() || (resource != null && isTeamMember(resource.data)));
+      allow list: if isVerifiedUser() && (isEmailAdmin() || resource.data.createdBy == request.auth.uid || request.auth.uid in resource.data.teamUids);
       allow create: if isValidId(docId)
         && isVerifiedUser()
-        && isValidAccountingDocument(incoming())
-        && incoming().createdBy == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/customers/$(incoming().customerId));
+        && isValidAccountingDocument(request.resource.data)
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && exists(/databases/$(database)/documents/customers/$(request.resource.data.customerId));
       allow update: if isValidId(docId)
         && isVerifiedUser()
-        && isValidAccountingDocument(incoming())
-        && incoming().createdBy == existing().createdBy
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
+        && isValidAccountingDocument(request.resource.data)
+        && request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
         && (
           isAdmin()
           || (
-            isTeamMember(existing())
-            && !(existing().status in ['paid', 'cancelled'])
-            && (
-              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentMethod', 'paymentBank', 'paymentChequeNo', 'paymentDate', 'updatedAt'])
-              || incoming().diff(existing()).affectedKeys().hasOnly([
-                'docNumber', 'docDate', 'dueDate', 'copyType', 'refDocId', 'refDocNumber', 'installmentInfo',
-                'projectId', 'eventName', 'durationText', 'customerId', 'customerEntityType', 'customerSnapshot',
-                'items', 'subtotal', 'vatEnabled', 'vatRate', 'vatAmount', 'whtEnabled', 'whtRate',
-                'whtAmount', 'grandTotal', 'netPayable', 'thaiBahtText', 'notesRed', 'termsText',
-                'paymentMethod', 'paymentBank', 'paymentChequeNo', 'paymentDate',
-                'watermarkConfig', 'showStamp', 'showSignature', 'status',
-                'issueMode', 'specialDeliveryDate', 'revisionNumber', 'specialCaseReason',
-                'showSpecialNoteOnPdf', 'lastEditedBy', 'teamUids', 'updatedAt'
-              ])
-            )
+            isTeamMember(resource.data)
+            && !(resource.data.status in ['paid', 'cancelled'])
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['type', 'createdBy', 'createdAt'])
           )
         );
-      allow delete: if isValidId(docId) && (isAdmin() || (isVerifiedUser() && existing().createdBy == request.auth.uid && existing().status == 'draft'));
+      allow delete: if isValidId(docId) && (isAdmin() || (isVerifiedUser() && resource.data.createdBy == request.auth.uid && resource.data.status == 'draft'));
     }
 
     match /expenses/{expenseId} {
-      allow get: if isValidId(expenseId) && (isAdmin() || isTeamMember(existing()));
-      allow list: if isVerifiedUser() && (isEmailAdmin() || existing().createdBy == request.auth.uid || request.auth.uid in existing().teamUids);
+      allow get: if isValidId(expenseId) && (isAdmin() || (resource != null && isTeamMember(resource.data)));
+      allow list: if isVerifiedUser() && (isEmailAdmin() || resource.data.createdBy == request.auth.uid || request.auth.uid in resource.data.teamUids);
       allow create: if isValidId(expenseId)
         && isVerifiedUser()
-        && isValidExpense(incoming())
-        && incoming().createdBy == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/projects/$(incoming().projectId));
+        && isValidExpense(request.resource.data)
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && exists(/databases/$(database)/documents/projects/$(request.resource.data.projectId));
       allow update: if isValidId(expenseId)
         && isVerifiedUser()
-        && isValidExpense(incoming())
-        && incoming().createdBy == existing().createdBy
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
+        && isValidExpense(request.resource.data)
+        && request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
         && (
           isAdmin()
           || (
-            isTeamMember(existing())
+            isTeamMember(resource.data)
             && (
-              incoming().diff(existing()).affectedKeys().hasOnly([
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
                 'lineNotifiedAt', 'lineNotifyChannel', 'wht50TawiNo', 'wht50TawiIssued', 'updatedAt'
               ])
               || (
-                (!('emergencyStatus' in existing()) || existing().emergencyStatus != 'reimbursed')
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'projectId', 'eventName', 'supplierId', 'supplierName', 'supplierTaxId', 'supplierAddress',
-                  'payeeEntityType', 'whtFormType', 'whtIncomeCode',
-                  'categoryId', 'categoryName', 'description', 'amount', 'vatRate', 'vatAmount',
-                  'vatTreatment', 'preVatBaseAmount', 'nonDeductibleVatAmount',
-                  'whtRate', 'whtAmount', 'netPaid', 'paymentDate', 'monthYear', 'receiptUrl', 'extraPhotoUrl',
-                  'scanFileUrl', 'scanFileName', 'scanFileType', 'scanPageCount', 'scanFileSizeBytes',
-                  'wht50TawiNo', 'wht50TawiIssued', 'incomeType50Tawi',
-                  'isEmergencyCash', 'emergencyVoucherNo', 'payerType', 'payerName', 'payerPhone',
-                  'urgencyReason', 'emergencyStatus', 'lineNotifiedAt', 'lineNotifyChannel',
-                  'teamUids', 'updatedAt'
-                ])
+                (!('emergencyStatus' in resource.data) || resource.data.emergencyStatus != 'reimbursed')
+                && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['createdBy', 'createdAt'])
               )
             )
           )
         );
-      allow delete: if isValidId(expenseId) && (isAdmin() || (isVerifiedUser() && existing().createdBy == request.auth.uid));
+      allow delete: if isValidId(expenseId) && (isAdmin() || (isVerifiedUser() && resource.data.createdBy == request.auth.uid));
     }
 
     match /annual_ledgers/{ledgerId} {
-      allow get: if isValidId(ledgerId) && (isAdmin() || isTeamMember(existing()));
-      allow list: if isVerifiedUser() && (isEmailAdmin() || existing().createdBy == request.auth.uid || request.auth.uid in existing().teamUids);
+      allow get: if isValidId(ledgerId) && (isAdmin() || (resource != null && isTeamMember(resource.data)));
+      allow list: if isVerifiedUser() && (isEmailAdmin() || resource.data.createdBy == request.auth.uid || request.auth.uid in resource.data.teamUids);
       allow create: if isValidId(ledgerId)
         && isVerifiedUser()
-        && isValidAnnualLedger(incoming())
-        && incoming().createdBy == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && isValidAnnualLedger(request.resource.data)
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
       allow update: if isValidId(ledgerId)
         && isVerifiedUser()
-        && isValidAnnualLedger(incoming())
-        && incoming().createdBy == existing().createdBy
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
+        && isValidAnnualLedger(request.resource.data)
+        && request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
         && (
           isAdmin()
           || (
-            isTeamMember(existing())
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'dataSourceMode',
-              'cashOnHand', 'cashAtBank', 'tradeReceivables', 'accruedInterestReceivable',
-              'withholdingTaxAsset', 'revenueDeptReceivable', 'prepaidExpenses',
-              'workInProgress', 'otherCurrentAssets', 'relatedPartyLoan',
-              'equipmentToolsCost', 'equipmentToolsAccumDep', 'equipmentToolsDepYear',
-              'equipmentOfficeCost', 'equipmentOfficeAccumDep', 'equipmentOfficeDepYear',
-              'tradePayables', 'unearnedRevenue', 'customerDeposits',
-              'accruedExpenses', 'withholdingTaxPayable', 'otherCurrentLiabilities',
-              'registeredCapitalShares', 'parValuePerShare', 'paidUpCapital', 'retainedEarningsOpening',
-              'serviceRevenue', 'otherIncome', 'costOfServices', 'sellingExpenses',
-              'adminExpenses', 'incomeTaxExpense',
-              'registrationNumber', 'registrationDateTh', 'businessAddress', 'directorName',
-              'cpaFirmName', 'cpaAuditorName', 'cpaLicenseNo', 'auditDateTh',
-              'agmMeetingNo', 'agmDateTh', 'dbdSubmitted', 'rdPnd50Submitted', 'rdPnd51Submitted',
-              'taxLossCarryforward5Yr', 'taxNonDeductibleAddBack', 'notesSummary',
-              'teamUids', 'updatedAt'
-            ])
+            isTeamMember(resource.data)
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['fiscalYearBe', 'fiscalYearCe', 'createdBy', 'createdAt'])
           )
         );
       allow delete: if isValidId(ledgerId) && isAdmin();

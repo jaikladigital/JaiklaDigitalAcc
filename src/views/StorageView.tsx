@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { deleteDoc, doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import { deleteDoc, doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import {
   BarChart,
   Bar,
@@ -30,8 +30,8 @@ import {
   auth,
   db,
   deleteStorageFile,
-  handleFirestoreError,
   listStorageUsage,
+  logFirestoreError,
   OperationType,
   StorageAssetItem,
 } from '../firebase';
@@ -64,7 +64,8 @@ import {
   toastSuccess,
 } from '../utils/swal';
 import { formatThaiLineBreaks } from '../utils/thaiText';
-import { buildSanitizedUrgentRequestDoc } from '../utils/urgentReconciliation';
+import { formatFriendlyAccountingError } from '../utils/thaiErrorMessages';
+import { safeUpdateUrgentRequestDoc } from '../utils/urgentReconciliation';
 import { ModalPortal } from '../components/ModalPortal';
 import { ThaiText } from '../components/ThaiText';
 
@@ -308,7 +309,12 @@ export const StorageView: React.FC<StorageViewProps> = ({
       );
     } catch (err) {
       closeSwal();
-      handleFirestoreError(err, OperationType.UPDATE, `expenses/${entry.expense.id}`);
+      logFirestoreError(err, OperationType.UPDATE, `expenses/${entry.expense.id}`);
+      const friendly = formatFriendlyAccountingError(err, {
+        actionLabel: 'บีบอัดรูปภาพหลักฐาน',
+        targetCollection: 'expenses',
+      });
+      toastError(friendly.title, friendly.message);
     } finally {
       setBusyAction(false);
     }
@@ -393,23 +399,13 @@ export const StorageView: React.FC<StorageViewProps> = ({
           }
         }
         if (changed && targetReq) {
-          try {
-            await updateDoc(doc(db, 'urgent_requests', reqId), patch);
-          } catch {
-            await setDoc(
-              doc(db, 'urgent_requests', reqId),
-              buildSanitizedUrgentRequestDoc(targetReq, {
-                receiptUrl:
-                  typeof patch.receiptUrl === 'string' ? patch.receiptUrl : targetReq.receiptUrl,
-                extraPhotoUrl:
-                  typeof patch.extraPhotoUrl === 'string'
-                    ? patch.extraPhotoUrl
-                    : targetReq.extraPhotoUrl,
-                status: targetReq.status || 'pending_review',
-                updatedAt: serverTimestamp(),
-              })
-            );
-          }
+          await safeUpdateUrgentRequestDoc(reqId, targetReq, {
+            status: targetReq.status || 'pending_review',
+            ...(typeof patch.receiptUrl === 'string' ? { receiptUrl: patch.receiptUrl } : {}),
+            ...(typeof patch.extraPhotoUrl === 'string'
+              ? { extraPhotoUrl: patch.extraPhotoUrl }
+              : {}),
+          });
         }
       }
 
@@ -460,7 +456,12 @@ export const StorageView: React.FC<StorageViewProps> = ({
       toastSuccess('ลบรูปภาพและคืนพื้นที่เรียบร้อย', `คืนพื้นที่ได้ ${formatBytes(entry.bytes)}`);
     } catch (err) {
       closeSwal();
-      handleFirestoreError(err, OperationType.UPDATE, `expenses/${entry.expense.id}`);
+      logFirestoreError(err, OperationType.UPDATE, `expenses/${entry.expense.id}`);
+      const friendly = formatFriendlyAccountingError(err, {
+        actionLabel: 'ลบรูปภาพหลักฐาน',
+        targetCollection: 'expenses',
+      });
+      toastError(friendly.title, friendly.message);
     } finally {
       setBusyAction(false);
     }

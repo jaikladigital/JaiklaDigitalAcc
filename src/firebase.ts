@@ -355,18 +355,19 @@ export async function ensureImageUrlWithinLimit(
   const beforeBytes = getStringUtf8Bytes(trimmed);
 
   if (trimmed.startsWith('data:image/')) {
-    if (beforeBytes <= maxBytes) {
+    if (beforeBytes <= maxBytes && beforeBytes <= 58000) {
       return { url: trimmed, beforeBytes, afterBytes: beforeBytes, reencoded: false };
     }
     try {
       const img = await loadImageElementFromSrc(trimmed);
+      const effectiveLimit = Math.min(maxBytes, 58000);
       const { dataUrl, bytes } = encodeImageUnderByteLimit(
         img,
-        maxBytes,
+        effectiveLimit,
         preferredMaxWidth,
         preferredQuality
       );
-      if (dataUrl && bytes > 0 && bytes <= 59500) {
+      if (dataUrl && bytes > 0 && bytes <= 58000) {
         return {
           url: dataUrl,
           beforeBytes,
@@ -374,9 +375,10 @@ export async function ensureImageUrlWithinLimit(
           reencoded: true,
         };
       }
+      return { url: '', beforeBytes, afterBytes: 0, reencoded: true };
     } catch {
-      // Legacy image might have been corrupted earlier; avoid throwing if <= 59KB
-      if (beforeBytes <= 59000) {
+      // Legacy image might have been corrupted earlier; avoid throwing if <= 58KB
+      if (beforeBytes <= 58000) {
         return { url: trimmed, beforeBytes, afterBytes: beforeBytes, reencoded: false };
       }
       return { url: '', beforeBytes, afterBytes: 0, reencoded: true };
@@ -384,7 +386,7 @@ export async function ensureImageUrlWithinLimit(
   }
 
   // Remote HTTPS Storage URLs are short links (< 2KB)
-  if (beforeBytes <= 59000) {
+  if (beforeBytes <= 58000) {
     return { url: trimmed, beforeBytes, afterBytes: beforeBytes, reencoded: false };
   }
 
