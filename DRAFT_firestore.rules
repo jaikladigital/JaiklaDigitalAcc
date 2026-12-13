@@ -88,7 +88,10 @@ service cloud.firestore {
           'companyNameTh', 'companyNameEn', 'taxId', 'branch', 'address', 'phone', 'email',
           'bankName', 'bankBranch', 'bankAccountNo', 'bankAccountName',
           'defaultVatRate', 'defaultWhtRate',
-          'logoUrl', 'watermarkUrl', 'stampUrl', 'signatureUrl', 'lineOaId', 'updatedBy', 'updatedAt'
+          'logoUrl', 'watermarkUrl', 'stampUrl', 'signatureUrl', 'lineOaId',
+          'directorName', 'registeredCapital', 'dbdStatus', 'dbdObjective', 'lastDbdSyncAt', 'lastChangeSummary',
+          'showGraphics',
+          'updatedBy', 'updatedAt'
         ])
         && data.companyNameTh is string && data.companyNameTh.size() >= 1 && data.companyNameTh.size() <= 200
         && data.companyNameEn is string && data.companyNameEn.size() >= 1 && data.companyNameEn.size() <= 200
@@ -108,6 +111,13 @@ service cloud.firestore {
         && isOptionalString(data, 'stampUrl', 1000)
         && isOptionalString(data, 'signatureUrl', 1000)
         && isOptionalString(data, 'lineOaId', 60)
+        && isOptionalString(data, 'directorName', 150)
+        && isOptionalNumber(data, 'registeredCapital')
+        && isOptionalString(data, 'dbdStatus', 120)
+        && isOptionalString(data, 'dbdObjective', 300)
+        && isOptionalString(data, 'lastDbdSyncAt', 60)
+        && isOptionalString(data, 'lastChangeSummary', 500)
+        && (!('showGraphics' in data) || data.showGraphics is bool)
         && data.updatedBy is string && data.updatedBy.size() <= 128
         && data.updatedAt is timestamp;
     }
@@ -189,7 +199,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'type', 'docNumber', 'docDate', 'dueDate', 'copyType', 'refDocId', 'refDocNumber',
-          'installmentInfo', 'projectId', 'eventName', 'durationText', 'customerId',
+          'installmentInfo', 'projectId', 'eventName', 'durationText', 'customerId', 'customerEntityType',
           'customerSnapshot', 'items', 'subtotal', 'vatEnabled', 'vatRate', 'vatAmount',
           'whtEnabled', 'whtRate', 'whtAmount', 'grandTotal', 'netPayable', 'thaiBahtText',
           'notesRed', 'termsText', 'paymentMethod', 'paymentBank', 'paymentChequeNo',
@@ -210,6 +220,7 @@ service cloud.firestore {
         && data.eventName is string && data.eventName.size() >= 1 && data.eventName.size() <= 250
         && isOptionalString(data, 'durationText', 120)
         && isValidId(data.customerId)
+        && (!('customerEntityType' in data) || data.customerEntityType in ['corporate', 'individual'])
         && data.customerSnapshot is map
         && data.items is list && data.items.size() >= 1 && data.items.size() <= 50 && data.items[0] is map
         && data.subtotal is number && data.subtotal >= 0
@@ -252,8 +263,11 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'projectId', 'eventName', 'supplierId', 'supplierName', 'supplierTaxId', 'supplierAddress',
+          'payeeEntityType', 'whtFormType', 'whtIncomeCode',
           'categoryId', 'categoryName', 'description', 'amount', 'vatRate', 'vatAmount',
+          'vatTreatment', 'preVatBaseAmount', 'nonDeductibleVatAmount',
           'whtRate', 'whtAmount', 'netPaid', 'paymentDate', 'monthYear', 'receiptUrl', 'extraPhotoUrl',
+          'scanFileUrl', 'scanFileName', 'scanFileType', 'scanPageCount', 'scanFileSizeBytes',
           'wht50TawiNo', 'wht50TawiIssued', 'incomeType50Tawi',
           'isEmergencyCash', 'emergencyVoucherNo', 'payerType', 'payerName', 'payerPhone',
           'urgencyReason', 'emergencyStatus', 'lineNotifiedAt', 'lineNotifyChannel',
@@ -265,12 +279,18 @@ service cloud.firestore {
         && data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 250
         && isOptionalString(data, 'supplierTaxId', 30)
         && isOptionalString(data, 'supplierAddress', 600)
+        && (!('payeeEntityType' in data) || data.payeeEntityType in ['corporate', 'individual'])
+        && (!('whtFormType' in data) || data.whtFormType in ['PND3', 'PND53', 'PND1', 'NONE'])
+        && isOptionalString(data, 'whtIncomeCode', 60)
         && isOptionalString(data, 'categoryId', 128)
         && isOptionalString(data, 'categoryName', 150)
         && data.description is string && data.description.size() >= 1 && data.description.size() <= 500
         && data.amount is number && data.amount >= 0
         && data.vatRate is number && data.vatRate >= 0 && data.vatRate <= 30
         && data.vatAmount is number && data.vatAmount >= 0
+        && (!('vatTreatment' in data) || data.vatTreatment in ['none', 'deductible', 'non_deductible'])
+        && isOptionalNumber(data, 'preVatBaseAmount')
+        && isOptionalNumber(data, 'nonDeductibleVatAmount')
         && data.whtRate is number && data.whtRate >= 0 && data.whtRate <= 30
         && data.whtAmount is number && data.whtAmount >= 0
         && data.netPaid is number && data.netPaid >= 0
@@ -278,6 +298,11 @@ service cloud.firestore {
         && data.monthYear is string && data.monthYear.matches('^\\d{4}-\\d{2}$')
         && isOptionalString(data, 'receiptUrl', 60000)
         && isOptionalString(data, 'extraPhotoUrl', 60000)
+        && isOptionalString(data, 'scanFileUrl', 2000)
+        && isOptionalString(data, 'scanFileName', 250)
+        && isOptionalString(data, 'scanFileType', 100)
+        && isOptionalNumber(data, 'scanPageCount')
+        && isOptionalNumber(data, 'scanFileSizeBytes')
         && isOptionalString(data, 'wht50TawiNo', 60)
         && (!('wht50TawiIssued' in data) || data.wht50TawiIssued is bool)
         && isOptionalString(data, 'incomeType50Tawi', 200)
@@ -292,6 +317,133 @@ service cloud.firestore {
         && isOptionalString(data, 'lineNotifyChannel', 50)
         && isValidId(data.createdBy)
         && isValidTeamList(data.teamUids)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAnnualLedger(data) {
+      return data.keys().hasAll([
+          'fiscalYearBe', 'fiscalYearCe', 'dataSourceMode', 'cashOnHand', 'cashAtBank',
+          'paidUpCapital', 'serviceRevenue', 'costOfServices', 'adminExpenses',
+          'registrationNumber', 'directorName', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'fiscalYearBe', 'fiscalYearCe', 'dataSourceMode',
+          'cashOnHand', 'cashAtBank', 'tradeReceivables', 'accruedInterestReceivable',
+          'withholdingTaxAsset', 'revenueDeptReceivable', 'prepaidExpenses',
+          'workInProgress', 'otherCurrentAssets', 'relatedPartyLoan',
+          'equipmentToolsCost', 'equipmentToolsAccumDep', 'equipmentToolsDepYear',
+          'equipmentOfficeCost', 'equipmentOfficeAccumDep', 'equipmentOfficeDepYear',
+          'tradePayables', 'unearnedRevenue', 'customerDeposits',
+          'accruedExpenses', 'withholdingTaxPayable', 'otherCurrentLiabilities',
+          'registeredCapitalShares', 'parValuePerShare', 'paidUpCapital', 'retainedEarningsOpening',
+          'serviceRevenue', 'otherIncome', 'costOfServices', 'sellingExpenses',
+          'adminExpenses', 'incomeTaxExpense',
+          'registrationNumber', 'registrationDateTh', 'businessAddress', 'directorName',
+          'cpaFirmName', 'cpaAuditorName', 'cpaLicenseNo', 'auditDateTh',
+          'agmMeetingNo', 'agmDateTh', 'dbdSubmitted', 'rdPnd50Submitted', 'rdPnd51Submitted',
+          'taxLossCarryforward5Yr', 'taxNonDeductibleAddBack', 'notesSummary',
+          'createdBy', 'teamUids', 'createdAt', 'updatedAt'
+        ])
+        && data.fiscalYearBe is number && data.fiscalYearBe >= 2500 && data.fiscalYearBe <= 2700
+        && data.fiscalYearCe is number && data.fiscalYearCe >= 2000 && data.fiscalYearCe <= 2200
+        && data.dataSourceMode in ['audited', 'live_sync']
+        && data.cashOnHand is number
+        && data.cashAtBank is number
+        && isOptionalNumber(data, 'tradeReceivables')
+        && isOptionalNumber(data, 'accruedInterestReceivable')
+        && isOptionalNumber(data, 'withholdingTaxAsset')
+        && isOptionalNumber(data, 'revenueDeptReceivable')
+        && isOptionalNumber(data, 'prepaidExpenses')
+        && isOptionalNumber(data, 'workInProgress')
+        && isOptionalNumber(data, 'otherCurrentAssets')
+        && isOptionalNumber(data, 'relatedPartyLoan')
+        && isOptionalNumber(data, 'equipmentToolsCost')
+        && isOptionalNumber(data, 'equipmentToolsAccumDep')
+        && isOptionalNumber(data, 'equipmentToolsDepYear')
+        && isOptionalNumber(data, 'equipmentOfficeCost')
+        && isOptionalNumber(data, 'equipmentOfficeAccumDep')
+        && isOptionalNumber(data, 'equipmentOfficeDepYear')
+        && isOptionalNumber(data, 'tradePayables')
+        && isOptionalNumber(data, 'unearnedRevenue')
+        && isOptionalNumber(data, 'customerDeposits')
+        && isOptionalNumber(data, 'accruedExpenses')
+        && isOptionalNumber(data, 'withholdingTaxPayable')
+        && isOptionalNumber(data, 'otherCurrentLiabilities')
+        && isOptionalNumber(data, 'registeredCapitalShares')
+        && isOptionalNumber(data, 'parValuePerShare')
+        && data.paidUpCapital is number && data.paidUpCapital >= 0
+        && isOptionalNumber(data, 'retainedEarningsOpening')
+        && data.serviceRevenue is number
+        && isOptionalNumber(data, 'otherIncome')
+        && data.costOfServices is number
+        && isOptionalNumber(data, 'sellingExpenses')
+        && data.adminExpenses is number
+        && isOptionalNumber(data, 'incomeTaxExpense')
+        && data.registrationNumber is string && data.registrationNumber.size() >= 1 && data.registrationNumber.size() <= 40
+        && isOptionalString(data, 'registrationDateTh', 80)
+        && isOptionalString(data, 'businessAddress', 500)
+        && data.directorName is string && data.directorName.size() >= 1 && data.directorName.size() <= 150
+        && isOptionalString(data, 'cpaFirmName', 200)
+        && isOptionalString(data, 'cpaAuditorName', 150)
+        && isOptionalString(data, 'cpaLicenseNo', 60)
+        && isOptionalString(data, 'auditDateTh', 80)
+        && isOptionalString(data, 'agmMeetingNo', 40)
+        && isOptionalString(data, 'agmDateTh', 80)
+        && (!('dbdSubmitted' in data) || data.dbdSubmitted is bool)
+        && (!('rdPnd50Submitted' in data) || data.rdPnd50Submitted is bool)
+        && (!('rdPnd51Submitted' in data) || data.rdPnd51Submitted is bool)
+        && isOptionalNumber(data, 'taxLossCarryforward5Yr')
+        && isOptionalNumber(data, 'taxNonDeductibleAddBack')
+        && isOptionalString(data, 'notesSummary', 1500)
+        && isValidId(data.createdBy)
+        && isValidTeamList(data.teamUids)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUrgentRequest(data) {
+      return data.keys().hasAll([
+          'voucherNo', 'payerType', 'payerName', 'submitterLineId', 'submitterEmail',
+          'submitterPhone', 'projectName', 'description', 'amount', 'vatRate',
+          'vatAmount', 'whtRate', 'whtAmount', 'netPaid', 'paymentDate', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'voucherNo', 'payerType', 'payerName', 'submitterLineId', 'submitterEmail',
+          'submitterPhone', 'projectName', 'vendorName', 'vendorTaxId', 'description',
+          'urgencyReason', 'amount', 'vatRate', 'vatAmount', 'vatTreatment', 'whtRate', 'whtAmount',
+          'netPaid', 'paymentDate', 'receiptUrl', 'extraPhotoUrl', 'status',
+          'importedExpenseId', 'lineNotifiedAt', 'lineNotifyChannel', 'reviewNotes',
+          'createdAt', 'updatedAt'
+        ])
+        && data.voucherNo is string && data.voucherNo.size() >= 3 && data.voucherNo.size() <= 60
+        && data.payerType in ['employee', 'supplier']
+        && data.payerName is string && data.payerName.size() >= 1 && data.payerName.size() <= 250
+        && data.submitterLineId is string && data.submitterLineId.size() <= 100
+        && data.submitterEmail is string && data.submitterEmail.size() <= 150
+        && data.submitterPhone is string && data.submitterPhone.size() <= 60
+        && (data.submitterLineId.size() >= 1 || data.submitterEmail.size() >= 3 || data.submitterPhone.size() >= 6)
+        && data.projectName is string && data.projectName.size() >= 1 && data.projectName.size() <= 250
+        && isOptionalString(data, 'vendorName', 250)
+        && isOptionalString(data, 'vendorTaxId', 30)
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 500
+        && isOptionalString(data, 'urgencyReason', 500)
+        && data.amount is number && data.amount >= 0 && data.amount <= 50000000
+        && data.vatRate is number && data.vatRate >= 0 && data.vatRate <= 30
+        && data.vatAmount is number && data.vatAmount >= 0
+        && (!('vatTreatment' in data) || data.vatTreatment in ['none', 'deductible', 'non_deductible'])
+        && data.whtRate is number && data.whtRate >= 0 && data.whtRate <= 30
+        && data.whtAmount is number && data.whtAmount >= 0
+        && data.netPaid is number && data.netPaid >= 0 && data.netPaid <= 50000000
+        && data.paymentDate is string && data.paymentDate.size() >= 8 && data.paymentDate.size() <= 30
+        && isOptionalString(data, 'receiptUrl', 60000)
+        && isOptionalString(data, 'extraPhotoUrl', 60000)
+        && data.status in ['pending_review', 'approved', 'imported', 'rejected']
+        && isOptionalString(data, 'importedExpenseId', 128)
+        && isOptionalString(data, 'lineNotifiedAt', 50)
+        && isOptionalString(data, 'lineNotifyChannel', 50)
+        && isOptionalString(data, 'reviewNotes', 500)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -479,7 +631,7 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentMethod', 'paymentBank', 'paymentChequeNo', 'paymentDate', 'updatedAt'])
               || incoming().diff(existing()).affectedKeys().hasOnly([
                 'docNumber', 'docDate', 'dueDate', 'copyType', 'refDocId', 'refDocNumber', 'installmentInfo',
-                'projectId', 'eventName', 'durationText', 'customerId', 'customerSnapshot',
+                'projectId', 'eventName', 'durationText', 'customerId', 'customerEntityType', 'customerSnapshot',
                 'items', 'subtotal', 'vatEnabled', 'vatRate', 'vatAmount', 'whtEnabled', 'whtRate',
                 'whtAmount', 'grandTotal', 'netPayable', 'thaiBahtText', 'notesRed', 'termsText',
                 'paymentMethod', 'paymentBank', 'paymentChequeNo', 'paymentDate',
@@ -521,8 +673,11 @@ service cloud.firestore {
                 (!('emergencyStatus' in existing()) || existing().emergencyStatus != 'reimbursed')
                 && incoming().diff(existing()).affectedKeys().hasOnly([
                   'projectId', 'eventName', 'supplierId', 'supplierName', 'supplierTaxId', 'supplierAddress',
+                  'payeeEntityType', 'whtFormType', 'whtIncomeCode',
                   'categoryId', 'categoryName', 'description', 'amount', 'vatRate', 'vatAmount',
+                  'vatTreatment', 'preVatBaseAmount', 'nonDeductibleVatAmount',
                   'whtRate', 'whtAmount', 'netPaid', 'paymentDate', 'monthYear', 'receiptUrl', 'extraPhotoUrl',
+                  'scanFileUrl', 'scanFileName', 'scanFileType', 'scanPageCount', 'scanFileSizeBytes',
                   'wht50TawiNo', 'wht50TawiIssued', 'incomeType50Tawi',
                   'isEmergencyCash', 'emergencyVoucherNo', 'payerType', 'payerName', 'payerPhone',
                   'urgencyReason', 'emergencyStatus', 'lineNotifiedAt', 'lineNotifyChannel',
@@ -533,6 +688,65 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidId(expenseId) && (isAdmin() || (isVerifiedUser() && existing().createdBy == request.auth.uid));
+    }
+
+    match /annual_ledgers/{ledgerId} {
+      allow get: if isValidId(ledgerId) && (isAdmin() || isTeamMember(existing()));
+      allow list: if isVerifiedUser() && (isEmailAdmin() || existing().createdBy == request.auth.uid || request.auth.uid in existing().teamUids);
+      allow create: if isValidId(ledgerId)
+        && isVerifiedUser()
+        && isValidAnnualLedger(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(ledgerId)
+        && isVerifiedUser()
+        && isValidAnnualLedger(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isTeamMember(existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'dataSourceMode',
+              'cashOnHand', 'cashAtBank', 'tradeReceivables', 'accruedInterestReceivable',
+              'withholdingTaxAsset', 'revenueDeptReceivable', 'prepaidExpenses',
+              'workInProgress', 'otherCurrentAssets', 'relatedPartyLoan',
+              'equipmentToolsCost', 'equipmentToolsAccumDep', 'equipmentToolsDepYear',
+              'equipmentOfficeCost', 'equipmentOfficeAccumDep', 'equipmentOfficeDepYear',
+              'tradePayables', 'unearnedRevenue', 'customerDeposits',
+              'accruedExpenses', 'withholdingTaxPayable', 'otherCurrentLiabilities',
+              'registeredCapitalShares', 'parValuePerShare', 'paidUpCapital', 'retainedEarningsOpening',
+              'serviceRevenue', 'otherIncome', 'costOfServices', 'sellingExpenses',
+              'adminExpenses', 'incomeTaxExpense',
+              'registrationNumber', 'registrationDateTh', 'businessAddress', 'directorName',
+              'cpaFirmName', 'cpaAuditorName', 'cpaLicenseNo', 'auditDateTh',
+              'agmMeetingNo', 'agmDateTh', 'dbdSubmitted', 'rdPnd50Submitted', 'rdPnd51Submitted',
+              'taxLossCarryforward5Yr', 'taxNonDeductibleAddBack', 'notesSummary',
+              'teamUids', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(ledgerId) && isAdmin();
+    }
+
+    match /urgent_requests/{requestId} {
+      allow get: if isValidId(requestId) && isAdmin();
+      allow list: if isEmailAdmin();
+      allow create: if isValidId(requestId)
+        && isValidUrgentRequest(incoming())
+        && incoming().status == 'pending_review'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && !('importedExpenseId' in incoming());
+      allow update: if isValidId(requestId)
+        && isAdmin()
+        && isValidUrgentRequest(incoming())
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(requestId) && isAdmin();
     }
   }
 }

@@ -1,4 +1,4 @@
-import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
+import { addDoc, collection, doc, getDocFromServer, serverTimestamp } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
   CompanyProfile,
@@ -202,10 +202,21 @@ export async function ensureCompanyOverheadInfrastructure(params: {
   ).slice(0, FIELD_LIMITS.maxTeamUids);
   let createdCount = 0;
 
-  // 1. Ensure Internal Customer
-  let customer = customers.find((c) => isInternalCompanyCustomer(c, company));
+  // 1. Ensure Internal Customer (verify it truly exists on server if cached locally)
+  const customer = customers.find((c) => isInternalCompanyCustomer(c, company));
   let customerId = customer?.id || '';
   let customerName = customer?.companyName || '';
+
+  if (customerId) {
+    try {
+      const custSnap = await getDocFromServer(doc(db, 'customers', customerId));
+      if (!custSnap.exists()) {
+        customerId = '';
+      }
+    } catch {
+      // Keep cached ID if server read is temporarily unavailable
+    }
+  }
 
   if (!customerId) {
     const baseName =

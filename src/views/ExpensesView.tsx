@@ -6,6 +6,7 @@ import {
   doc,
   getDocFromServer,
   serverTimestamp,
+  setDoc,
   updateDoc,
 } from 'firebase/firestore';
 import {
@@ -49,6 +50,7 @@ import {
   Project,
   ServiceCategory,
   Supplier,
+  UrgentExpenseRequest,
   VatTreatment,
   WhtFormType,
   clampString,
@@ -63,16 +65,18 @@ import {
 } from '../utils/formatters';
 import {
   closeSwal,
-  confirmDelete,
+  confirmDeleteExpenseItem,
   showUploadLoading,
   toastError,
   toastSuccess,
 } from '../utils/swal';
 import { formatThaiLineBreaks } from '../utils/thaiText';
 import {
+  diagnoseExpensePermissionFailure,
   formatFriendlyAccountingError,
   validateExpensePayloadForRules,
 } from '../utils/thaiErrorMessages';
+import { buildSanitizedUrgentRequestDoc } from '../utils/urgentReconciliation';
 import { Wht50TawiModal } from '../components/Wht50TawiModal';
 import { EmergencyCashVoucherModal } from '../components/EmergencyCashVoucherModal';
 import {
@@ -128,6 +132,7 @@ interface ExpensesViewProps {
   categories: ServiceCategory[];
   company: CompanyProfile;
   teamUids: string[];
+  urgentRequests?: UrgentExpenseRequest[];
   onOpenEmergencyTab?: () => void;
 }
 
@@ -140,6 +145,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   categories,
   company,
   teamUids,
+  urgentRequests = [],
   onOpenEmergencyTab,
 }) => {
   const [subTab, setSubTab] = useState<'list' | 'vat_audit' | 'wht_audit'>('list');
@@ -158,6 +164,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   const [ocrNote, setOcrNote] = useState('');
   const [ocrUnreadableFields, setOcrUnreadableFields] = useState<string[]>([]);
   const [settingUpOverhead, setSettingUpOverhead] = useState(false);
+  const [deletingExpenseId, setDeletingExpenseId] = useState<string | null>(null);
   const [vatNonDeductible, setVatNonDeductible] = useState(false);
   const [amountMode, setAmountMode] = useState<'before_vat' | 'gross_total'>('gross_total');
   const [vatTreatment, setVatTreatment] = useState<VatTreatment>('none');
@@ -689,6 +696,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       : clampString(baseCleanDescription, FIELD_LIMITS.description);
 
     let projectExistsInDb: boolean | undefined = undefined;
+    let lastAttemptedPayload: Record<string, unknown> | null = null;
 
     try {
       const [{ url: safeReceiptUrl }, { url: safeExtraPhotoUrl }] = await Promise.all([
@@ -734,13 +742,15 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         updatedAt: serverTimestamp(),
       };
 
-      const ruleCheck = validateExpensePayloadForRules(
-        {
-          ...payload,
-          createdBy: editingExpense ? editingExpense.createdBy : uid,
-        },
-        { isUpdate: Boolean(editingExpense) }
-      );
+      const createOrUpdatePayload = {
+        ...payload,
+        createdBy: editingExpense ? editingExpense.createdBy : uid,
+      };
+      lastAttemptedPayload = createOrUpdatePayload;
+
+      const ruleCheck = validateExpensePayloadForRules(createOrUpdatePayload, {
+        isUpdate: Boolean(editingExpense),
+      });
       if (!ruleCheck.ok) {
         toastError(
           'ข้อมูลยังไม่ครบถ้วนตามเงื่อนไขบัญชี',
@@ -787,10 +797,16 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         editingExpense ? OperationType.UPDATE : OperationType.CREATE,
         editingExpense ? `expenses/${editingExpense.id}` : 'expenses'
       );
+      const diagResult = lastAttemptedPayload
+        ? await diagnoseExpensePermissionFailure(lastAttemptedPayload, {
+            isUpdate: Boolean(editingExpense),
+          })
+        : {};
       const friendly = formatFriendlyAccountingError(error, {
         actionLabel: editingExpense ? 'บันทึกการแก้ไขรายจ่าย' : 'บันทึกรายจ่าย',
         targetCollection: 'expenses',
-        projectExistsInDb,
+        projectExistsInDb: diagResult.projectExistsOnServer ?? projectExistsInDb,
+        diagnosticDetail: diagResult.diagnosticDetail,
       });
       toastError(friendly.title, friendly.message);
     }
@@ -820,11 +836,46 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   };
 
   const handleDeleteExpense = async (exp: Expense) => {
-    const ok = await confirmDelete(exp.description);
+    if (deletingExpenseId) return;
+    const linkedUrgent = urgentRequests.find(
+      (r) =>
+        (r.importedExpenseId || '').trim() === exp.id ||
+        (exp.emergencyVoucherNo &&
+          r.voucherNo.trim().toUpperCase() === exp.emergencyVoucherNo.trim().toUpperCase())
+    );
+    const ok = await confirmDeleteExpenseItem({
+      badgeText: exp.emergencyVoucherNo || exp.eventName || 'EXPENSE',
+      title: exp.description || exp.eventName || 'รายการรายจ่าย',
+      subtitle: `${exp.supplierName} · ${formatShortDate(exp.paymentDate)}`,
+      amountText: `฿${formatTHB(exp.netPaid)}`,
+      extraNote: linkedUrgent
+        ? `รายการนี้เชื่อมกับคำขอเบิกด่วน ${linkedUrgent.voucherNo} — หากลบออก ระบบจะปรับสถานะคำขอดังกล่าวกลับเป็น "รอตรวจสอบ" โดยอัตโนมัติ`
+        : undefined,
+    });
     if (!ok) return;
+
+    setDeletingExpenseId(exp.id);
     try {
       await deleteDoc(doc(db, 'expenses', exp.id));
-      toastSuccess('ลบรายการรายจ่ายแล้ว');
+      if (linkedUrgent) {
+        try {
+          await updateDoc(doc(db, 'urgent_requests', linkedUrgent.id), {
+            status: 'pending_review',
+            importedExpenseId: '',
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          await setDoc(
+            doc(db, 'urgent_requests', linkedUrgent.id),
+            buildSanitizedUrgentRequestDoc(linkedUrgent, {
+              status: 'pending_review',
+              importedExpenseId: '',
+              updatedAt: serverTimestamp(),
+            })
+          ).catch(() => {});
+        }
+      }
+      toastSuccess('ลบรายการรายจ่ายเรียบร้อยแล้ว');
     } catch (error) {
       logFirestoreError(error, OperationType.DELETE, `expenses/${exp.id}`);
       const friendly = formatFriendlyAccountingError(error, {
@@ -832,6 +883,8 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         targetCollection: 'expenses',
       });
       toastError(friendly.title, friendly.message);
+    } finally {
+      setDeletingExpenseId(null);
     }
   };
 
@@ -1175,11 +1228,13 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                           </button>
                           <button
                             type="button"
+                            disabled={deletingExpenseId === e.id}
                             onClick={() => handleDeleteExpense(e)}
-                            className="btn btn-sm btn-light border text-danger"
-                            aria-label="ลบรายการ"
+                            className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
+                            aria-label={`ลบรายการ ${e.description}`}
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>{deletingExpenseId === e.id ? 'กำลังลบ...' : 'ลบ'}</span>
                           </button>
                         </div>
                       </div>
@@ -1348,11 +1403,14 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                               </button>
                               <button
                                 type="button"
+                                disabled={deletingExpenseId === e.id}
                                 onClick={() => handleDeleteExpense(e)}
-                                className="btn btn-sm btn-light border text-danger"
-                                title="ลบรายการ"
+                                className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
+                                title="ลบรายการรายจ่ายนี้"
+                                aria-label={`ลบรายการ ${e.description}`}
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>{deletingExpenseId === e.id ? 'กำลังลบ...' : 'ลบ'}</span>
                               </button>
                             </div>
                           </td>

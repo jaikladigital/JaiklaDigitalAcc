@@ -39,6 +39,7 @@ interface UrgentReconciliationPanelProps {
   expenses: Expense[];
   onImportMissingRequest: (req: UrgentExpenseRequest) => void;
   onEditUrgentRequest: (req: UrgentExpenseRequest) => void;
+  onDeleteUrgentRequest?: (req: UrgentExpenseRequest) => void;
   onEditExpense: (exp: Expense) => void;
   onDeleteDuplicateExpense: (exp: Expense) => void;
 }
@@ -48,6 +49,7 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
   expenses,
   onImportMissingRequest,
   onEditUrgentRequest,
+  onDeleteUrgentRequest,
   onEditExpense,
   onDeleteDuplicateExpense,
 }) => {
@@ -438,12 +440,13 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
                         {request.vendorName || request.payerName} · {request.description}
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       <button
                         type="button"
                         onClick={() => onEditUrgentRequest(request)}
-                        className="btn btn-sm btn-outline-primary text-[11px] py-1 px-2"
+                        className="btn btn-sm btn-outline-primary text-[11px] py-1 px-2 inline-flex items-center gap-1"
                       >
+                        <Edit3 className="w-3 h-3" />
                         แก้ไขข้อมูล
                       </button>
                       <button
@@ -453,6 +456,16 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
                       >
                         {isBrokenImportFlag ? 'นำเข้าบัญชีใหม่' : 'นำเข้าบัญชีและอนุมัติ'}
                       </button>
+                      {onDeleteUrgentRequest && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteUrgentRequest(request)}
+                          className="btn btn-sm btn-outline-danger text-[11px] py-1 px-2 inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          ลบ
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}

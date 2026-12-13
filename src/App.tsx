@@ -1115,6 +1115,7 @@ function MainApp() {
               categories={categories}
               company={company}
               teamUids={teamUids}
+              urgentRequests={urgentRequests}
               onOpenEmergencyTab={() => setActiveTab('emergency')}
             />
           )}

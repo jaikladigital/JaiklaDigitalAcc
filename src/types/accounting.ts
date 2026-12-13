@@ -426,8 +426,8 @@ export function getUtf8ByteLength(value: string | undefined): number {
   return unescape(encodeURIComponent(value)).length;
 }
 
-export function clampString(value: string | undefined, maxBytes: number): string {
-  const trimmed = (value ?? '').trim();
+export function clampString(value: unknown, maxBytes: number): string {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
   if (!trimmed || maxBytes <= 0) return '';
   if (getUtf8ByteLength(trimmed) <= maxBytes) return trimmed;
 

@@ -81,7 +81,8 @@ import {
 } from '../utils/vatCompliance';
 import {
   closeSwal,
-  confirmDelete,
+  confirmDeleteExpenseItem,
+  confirmDeleteUrgentRequest,
   showUploadLoading,
   toastError,
   toastSuccess,
@@ -105,6 +106,7 @@ import {
   suggestCategoryForExpenseText,
 } from '../utils/companyOverheadSetup';
 import {
+  diagnoseExpensePermissionFailure,
   formatFriendlyAccountingError,
   validateExpensePayloadForRules,
 } from '../utils/thaiErrorMessages';
@@ -173,6 +175,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
   const [settingUpOverhead, setSettingUpOverhead] = useState(false);
   const [vatNonDeductible, setVatNonDeductible] = useState(false);
   const [showRichMenuGuide, setShowRichMenuGuide] = useState(false);
+  const [deletingUrgentId, setDeletingUrgentId] = useState<string | null>(null);
+  const [deletingExpenseId, setDeletingExpenseId] = useState<string | null>(null);
 
   const overheadReadiness = useMemo(
     () => checkOverheadReadiness(company, customers, projects, categories),
@@ -714,6 +718,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
     );
 
     let projectExistsInDb: boolean | undefined = undefined;
+    let lastAttemptedPayload: Record<string, unknown> | null = null;
 
     try {
       const projSnap = await getDocFromServer(doc(db, 'projects', proj.id));
@@ -802,13 +807,15 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         updatedAt: serverTimestamp(),
       };
 
-      const ruleCheck = validateExpensePayloadForRules(
-        {
-          ...payloadData,
-          createdBy: editingExpense ? editingExpense.createdBy : uid,
-        },
-        { isUpdate: Boolean(editingExpense) }
-      );
+      const createOrUpdatePayload = {
+        ...payloadData,
+        createdBy: editingExpense ? editingExpense.createdBy : uid,
+      };
+      lastAttemptedPayload = createOrUpdatePayload;
+
+      const ruleCheck = validateExpensePayloadForRules(createOrUpdatePayload, {
+        isUpdate: Boolean(editingExpense),
+      });
       if (!ruleCheck.ok) {
         toastError(
           'ข้อมูลยังไม่ครบถ้วนตามเงื่อนไขบัญชี',
@@ -862,10 +869,16 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         editingExpense ? OperationType.UPDATE : OperationType.CREATE,
         editingExpense ? `expenses/${editingExpense.id}` : 'expenses'
       );
+      const diagResult = lastAttemptedPayload
+        ? await diagnoseExpensePermissionFailure(lastAttemptedPayload, {
+            isUpdate: Boolean(editingExpense),
+          })
+        : {};
       const friendly = formatFriendlyAccountingError(error, {
         actionLabel: editingExpense ? 'บันทึกการแก้ไขใบเบิกเงินสด' : 'บันทึกใบเบิกเงินสดฉุกเฉิน',
         targetCollection: 'expenses',
-        projectExistsInDb,
+        projectExistsInDb: diagResult.projectExistsOnServer ?? projectExistsInDb,
+        diagnosticDetail: diagResult.diagnosticDetail,
       });
       toastError(friendly.title, friendly.message);
     } finally {
@@ -891,11 +904,46 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
   };
 
   const handleDelete = async (exp: Expense) => {
-    const ok = await confirmDelete(`${exp.emergencyVoucherNo || ''} - ${exp.description}`);
+    if (deletingExpenseId) return;
+    const linkedUrgent = urgentRequests.find(
+      (r) =>
+        (r.importedExpenseId || '').trim() === exp.id ||
+        (exp.emergencyVoucherNo &&
+          r.voucherNo.trim().toUpperCase() === exp.emergencyVoucherNo.trim().toUpperCase())
+    );
+    const ok = await confirmDeleteExpenseItem({
+      badgeText: exp.emergencyVoucherNo || `ECV-${exp.id.slice(0, 6).toUpperCase()}`,
+      title: exp.description || exp.eventName || 'รายการเบิกเงินสดฉุกเฉิน',
+      subtitle: `${exp.payerName || exp.supplierName} · ${formatShortDate(exp.paymentDate)}`,
+      amountText: `฿${formatTHB(exp.netPaid)}`,
+      extraNote: linkedUrgent
+        ? `พบคำขอเบิกด่วนต้นทาง (${linkedUrgent.voucherNo}) ผูกอยู่กับรายจ่ายนี้ — เมื่อลบแล้วระบบจะปรับสถานะคำขอดังกล่าวกลับเป็น "รอตรวจสอบ" เพื่อความถูกต้อง 2 ฝั่ง`
+        : undefined,
+    });
     if (!ok) return;
+
+    setDeletingExpenseId(exp.id);
     try {
       await deleteDoc(doc(db, 'expenses', exp.id));
-      toastSuccess('ลบรายการเงินสดฉุกเฉินแล้ว');
+      if (linkedUrgent) {
+        try {
+          await updateDoc(doc(db, 'urgent_requests', linkedUrgent.id), {
+            status: 'pending_review',
+            importedExpenseId: '',
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          await setDoc(
+            doc(db, 'urgent_requests', linkedUrgent.id),
+            buildSanitizedUrgentRequestDoc(linkedUrgent, {
+              status: 'pending_review',
+              importedExpenseId: '',
+              updatedAt: serverTimestamp(),
+            })
+          ).catch(() => {});
+        }
+      }
+      toastSuccess(`ลบรายการ ${exp.emergencyVoucherNo || ''} เรียบร้อยแล้ว`);
     } catch (error) {
       logFirestoreError(error, OperationType.DELETE, `expenses/${exp.id}`);
       const friendly = formatFriendlyAccountingError(error, {
@@ -903,6 +951,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         targetCollection: 'expenses',
       });
       toastError(friendly.title, friendly.message);
+    } finally {
+      setDeletingExpenseId(null);
     }
   };
 
@@ -980,11 +1030,33 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
   };
 
   const handleDeleteUrgentRequest = async (req: UrgentExpenseRequest) => {
-    const ok = await confirmDelete(`${req.voucherNo} - ${req.payerName}`);
-    if (!ok) return;
+    if (deletingUrgentId) return;
+    const matchedExpense = findMatchedExpenseForUrgentRequest(req, expenses);
+    const decision = await confirmDeleteUrgentRequest({
+      voucherNo: req.voucherNo,
+      payerName: req.payerName,
+      description: `${req.projectName} — ${req.description}`,
+      netPaidText: `฿${formatTHB(req.netPaid)}`,
+      hasLinkedExpense: Boolean(matchedExpense),
+      linkedExpenseVoucher: matchedExpense?.emergencyVoucherNo,
+    });
+    if (decision === 'cancel') return;
+
+    setDeletingUrgentId(req.id);
     try {
       await deleteDoc(doc(db, 'urgent_requests', req.id));
-      toastSuccess(`ลบคำขอเบิกด่วน ${req.voucherNo} แล้ว`);
+      if (decision === 'delete_both' && matchedExpense) {
+        await deleteDoc(doc(db, 'expenses', matchedExpense.id));
+        toastSuccess(
+          `ลบคำขอ ${req.voucherNo} และรายจ่ายในบัญชีเรียบร้อย`,
+          'ข้อมูลถูกนำออกจากทั้ง 2 ฝั่งแล้ว'
+        );
+      } else {
+        toastSuccess(
+          `ลบคำขอเบิกด่วน ${req.voucherNo} แล้ว`,
+          matchedExpense ? 'รายการรายจ่ายในสมุดบัญชียังคงอยู่ตามเดิม' : undefined
+        );
+      }
     } catch (error) {
       logFirestoreError(error, OperationType.DELETE, `urgent_requests/${req.id}`);
       const friendly = formatFriendlyAccountingError(error, {
@@ -992,6 +1064,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         targetCollection: 'urgent_requests',
       });
       toastError(friendly.title, friendly.message);
+    } finally {
+      setDeletingUrgentId(null);
     }
   };
 
@@ -1145,6 +1219,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
           expenses={expenses}
           onImportMissingRequest={(req) => openImportUrgentModal(req)}
           onEditUrgentRequest={(req) => setEditingUrgentRequest(req)}
+          onDeleteUrgentRequest={(req) => void handleDeleteUrgentRequest(req)}
           onEditExpense={(exp) => openEditModal(exp)}
           onDeleteDuplicateExpense={(exp) => void handleDelete(exp)}
         />
@@ -1304,10 +1379,13 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleDeleteUrgentRequest(req)}
-                        className="btn btn-sm btn-light border text-danger"
+                        disabled={deletingUrgentId === req.id}
+                        onClick={() => void handleDeleteUrgentRequest(req)}
+                        aria-label={`ลบคำขอ ${req.voucherNo}`}
+                        className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>{deletingUrgentId === req.id ? 'กำลังลบ...' : 'ลบ'}</span>
                       </button>
                     </>
                   ) : (
@@ -1332,10 +1410,13 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                       </span>
                       <button
                         type="button"
-                        onClick={() => handleDeleteUrgentRequest(req)}
-                        className="btn btn-sm btn-light border text-danger"
+                        disabled={deletingUrgentId === req.id}
+                        onClick={() => void handleDeleteUrgentRequest(req)}
+                        aria-label={`ลบคำขอ ${req.voucherNo}`}
+                        className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>{deletingUrgentId === req.id ? 'กำลังลบ...' : 'ลบ'}</span>
                       </button>
                     </div>
                   )}
@@ -1478,11 +1559,13 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDeleteUrgentRequest(req)}
-                            className="btn btn-sm btn-light border text-danger"
-                            title="ลบ"
+                            disabled={deletingUrgentId === req.id}
+                            onClick={() => void handleDeleteUrgentRequest(req)}
+                            aria-label={`ลบคำขอ ${req.voucherNo}`}
+                            className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>{deletingUrgentId === req.id ? 'กำลังลบ...' : 'ลบ'}</span>
                           </button>
                         </div>
                       ) : (
@@ -1509,18 +1592,19 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                             type="button"
                             onClick={() => setEditingUrgentRequest(req)}
                             className="btn btn-sm btn-outline-primary inline-flex items-center gap-1 whitespace-nowrap"
-                            title="แก้ไขข้อมูลเพิ่มเติม"
                           >
                             <Edit3 className="w-3.5 h-3.5" />
                             แก้ไข
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDeleteUrgentRequest(req)}
-                            className="btn btn-sm btn-light border text-danger"
-                            title="ลบประวัติ"
+                            disabled={deletingUrgentId === req.id}
+                            onClick={() => void handleDeleteUrgentRequest(req)}
+                            aria-label={`ลบคำขอ ${req.voucherNo}`}
+                            className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>{deletingUrgentId === req.id ? 'กำลังลบ...' : 'ลบ'}</span>
                           </button>
                         </div>
                       )}
@@ -1707,10 +1791,13 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                       )}
                       <button
                         type="button"
-                        onClick={() => handleDelete(exp)}
-                        className="btn btn-sm btn-light border text-danger"
+                        disabled={deletingExpenseId === exp.id}
+                        onClick={() => void handleDelete(exp)}
+                        aria-label={`ลบรายการ ${exp.emergencyVoucherNo || exp.id}`}
+                        className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>{deletingExpenseId === exp.id ? 'กำลังลบ...' : 'ลบ'}</span>
                       </button>
                     </div>
                   </div>
@@ -1919,11 +2006,13 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
 
                           <button
                             type="button"
-                            onClick={() => handleDelete(exp)}
-                            className="btn btn-sm btn-light border text-danger"
-                            title="ลบรายการ"
+                            disabled={deletingExpenseId === exp.id}
+                            onClick={() => void handleDelete(exp)}
+                            aria-label={`ลบรายการ ${exp.emergencyVoucherNo || exp.id}`}
+                            className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>{deletingExpenseId === exp.id ? 'กำลังลบ...' : 'ลบ'}</span>
                           </button>
                         </div>
                       </td>

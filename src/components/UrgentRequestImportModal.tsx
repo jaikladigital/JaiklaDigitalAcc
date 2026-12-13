@@ -56,6 +56,7 @@ import {
   suggestCategoryForExpenseText,
 } from '../utils/companyOverheadSetup';
 import {
+  diagnoseExpensePermissionFailure,
   formatFriendlyAccountingError,
   validateExpensePayloadForRules,
 } from '../utils/thaiErrorMessages';
@@ -464,6 +465,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
     let currentStepLabel = 'ตรวจสอบรายการในฐานข้อมูล';
     let createdExpenseId = '';
     let verifiedProjectExists: boolean | undefined = undefined;
+    let lastExpensePayload: Record<string, unknown> | null = null;
 
     try {
       // Final pre-write database cross-check to avoid duplicate expense entries
@@ -597,7 +599,12 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
             return;
           }
         }
-      } catch {
+      } catch (projCheckErr) {
+        const errText =
+          projCheckErr instanceof Error ? projCheckErr.message.toLowerCase() : '';
+        if (errText.includes('permission')) {
+          throw projCheckErr;
+        }
         // Proceed if server pre-read is unavailable offline; Firestore create rule enforces project existence
       }
 
@@ -704,6 +711,7 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
         updatedAt: serverTimestamp(),
       };
 
+      lastExpensePayload = expensePayload;
       const ruleCheck = validateExpensePayloadForRules(expensePayload, { isUpdate: false });
       if (!ruleCheck.ok) {
         toastError('ข้อมูลยังไม่ครบถ้วนตามเงื่อนไขบัญชี', ruleCheck.reason);
@@ -752,12 +760,19 @@ export const UrgentRequestImportModal: React.FC<UrgentRequestImportModalProps> =
           : currentOpPath.startsWith('urgent_requests')
             ? 'urgent_requests'
             : 'expenses';
+      let diagResult: { projectExistsOnServer?: boolean; diagnosticDetail?: string } = {};
+      if (targetCol === 'expenses' && lastExpensePayload) {
+        diagResult = await diagnoseExpensePermissionFailure(lastExpensePayload, {
+          isUpdate: false,
+        }).catch(() => ({}));
+      }
       const friendly = formatFriendlyAccountingError(error, {
         actionLabel: 'นำเข้าบัญชีและอนุมัติ',
         targetCollection: targetCol,
-        projectExistsInDb: verifiedProjectExists,
+        projectExistsInDb: diagResult.projectExistsOnServer ?? verifiedProjectExists,
         alreadySavedExpenseId: createdExpenseId || undefined,
         failedStepLabel: currentStepLabel,
+        diagnosticDetail: diagResult.diagnosticDetail,
       });
       toastError(friendly.title, friendly.message);
     } finally {

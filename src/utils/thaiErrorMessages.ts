@@ -1,4 +1,5 @@
-import { auth, getFirebaseTargetInfo } from '../firebase';
+import { doc, getDocFromServer } from 'firebase/firestore';
+import { auth, db, getFirebaseTargetInfo } from '../firebase';
 import { getUtf8ByteLength } from '../types/accounting';
 
 export interface FriendlyErrorResult {
@@ -331,6 +332,73 @@ export function validateExpensePayloadForRules(
 }
 
 /**
+ * Runs a targeted non-destructive server check when an `expenses` write fails with PERMISSION_DENIED
+ * to pinpoint whether the cause is unverified auth, missing parent project on server, or rule schema mismatch.
+ */
+export async function diagnoseExpensePermissionFailure(
+  payload: Record<string, unknown>,
+  options?: { isUpdate?: boolean }
+): Promise<{ projectExistsOnServer?: boolean; diagnosticDetail?: string }> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    return { diagnosticDetail: 'ไม่พบข้อมูลเซสชันผู้ใช้ (กรุณาเข้าสู่ระบบใหม่)' };
+  }
+
+  try {
+    const tokenRes = await currentUser.getIdTokenResult();
+    if (!currentUser.emailVerified && !tokenRes.claims.email_verified) {
+      return {
+        diagnosticDetail: `อีเมล ${currentUser.email || currentUser.uid} ยังไม่ได้ยืนยันสิทธิ์ (email_verified = false)`,
+      };
+    }
+  } catch {
+    // Continue checking
+  }
+
+  const ruleCheck = validateExpensePayloadForRules(payload, options);
+  if (!ruleCheck.ok && ruleCheck.reason) {
+    return { diagnosticDetail: ruleCheck.reason };
+  }
+
+  const projectId = typeof payload.projectId === 'string' ? payload.projectId.trim() : '';
+  let projectExistsOnServer: boolean | undefined = undefined;
+  if (projectId) {
+    try {
+      const snap = await getDocFromServer(doc(db, 'projects', projectId));
+      projectExistsOnServer = snap.exists();
+      if (!projectExistsOnServer) {
+        return {
+          projectExistsOnServer: false,
+          diagnosticDetail: `ไม่พบเอกสารโปรเจกต์รหัส "${projectId}" อยู่จริงบนเซิร์ฟเวอร์ฐานข้อมูล`,
+        };
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || '');
+      if (msg.toLowerCase().includes('permission')) {
+        return {
+          diagnosticDetail: `บัญชี ${currentUser.email || currentUser.uid} ไม่มีสิทธิ์อ่านโปรเจกต์ "${projectId}" บนเซิร์ฟเวอร์`,
+        };
+      }
+    }
+  }
+
+  const payloadKeys = Object.keys(payload).join(', ');
+  console.warn('[Accounting Diagnostic] Expense payload failed Firestore write:', {
+    target: getFirebaseTargetInfo(),
+    uid: currentUser.uid,
+    email: currentUser.email,
+    emailVerified: currentUser.emailVerified,
+    projectId,
+    projectExistsOnServer,
+    keys: payloadKeys,
+    receiptBytes: getUtf8ByteLength(String(payload.receiptUrl || '')),
+    extraPhotoBytes: getUtf8ByteLength(String(payload.extraPhotoUrl || '')),
+  });
+
+  return { projectExistsOnServer };
+}
+
+/**
  * Converts technical Firebase/Firestore/Auth/Network errors into clear, plain Thai explanations
  * that accountants and business users can understand immediately.
  */
@@ -342,6 +410,7 @@ export function formatFriendlyAccountingError(
     projectExistsInDb?: boolean;
     alreadySavedExpenseId?: string;
     failedStepLabel?: string;
+    diagnosticDetail?: string;
   }
 ): FriendlyErrorResult {
   const raw = error instanceof Error ? error.message : String(error || '');
@@ -353,6 +422,7 @@ export function formatFriendlyAccountingError(
 
   const title = `${context.actionLabel}ไม่สำเร็จ`;
   const stepNote = context.failedStepLabel ? ` (ขั้นตอน: ${context.failedStepLabel})` : '';
+  const diagNote = context.diagnosticDetail ? ` [สาเหตุ: ${context.diagnosticDetail}]` : '';
 
   if (!currentUser) {
     return {
@@ -399,7 +469,7 @@ export function formatFriendlyAccountingError(
       return {
         title,
         message:
-          `ฐานข้อมูล (${databaseId}) ปฏิเสธการบันทึกรายจ่าย${stepNote} สำหรับบัญชี ${email || currentUser.uid} — กรุณาตรวจสอบว่าโปรเจกต์ปลายทางยังมีอยู่ในระบบ รูปภาพบิลไม่ใหญ่เกิน 60 KB และลองกดบันทึกใหม่อีกครั้ง`,
+          `ฐานข้อมูล (${databaseId}) ปฏิเสธการบันทึกรายจ่าย${stepNote}${diagNote} สำหรับบัญชี ${email || currentUser.uid} — กรุณารีเฟรชหน้าเว็บ 1 ครั้ง (เพื่อให้รับกติกาฐานข้อมูลล่าสุด) แล้วกดบันทึกใหม่อีกครั้ง`,
       };
     }
 
@@ -407,14 +477,14 @@ export function formatFriendlyAccountingError(
       return {
         title,
         message:
-          `ไม่สามารถอัปเดตคำขอเบิกด่วนได้${stepNote} สำหรับบัญชี ${email || currentUser.uid} บนฐานข้อมูล ${databaseId || '(default)'} กรุณาลองรีเฟรชหน้าเว็บหรือตรวจสอบว่าคำขอยังไม่ถูกลบ`,
+          `ไม่สามารถอัปเดตคำขอเบิกด่วนได้${stepNote}${diagNote} สำหรับบัญชี ${email || currentUser.uid} บนฐานข้อมูล ${databaseId || '(default)'} กรุณาลองรีเฟรชหน้าเว็บหรือตรวจสอบว่าคำขอยังไม่ถูกลบ`,
       };
     }
 
     return {
       title,
       message:
-        `ระบบไม่ได้รับอนุญาตให้บันทึกข้อมูลรายการนี้${stepNote} (บัญชี: ${email || currentUser.uid}) กรุณารีเฟรชหน้าเว็บหรือเข้าสู่ระบบใหม่อีกครั้ง`,
+        `ระบบไม่ได้รับอนุญาตให้บันทึกข้อมูลรายการนี้${stepNote}${diagNote} (บัญชี: ${email || currentUser.uid}) กรุณารีเฟรชหน้าเว็บหรือเข้าสู่ระบบใหม่อีกครั้ง`,
     };
   }
 
