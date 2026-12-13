@@ -598,6 +598,16 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
       autoCopied = false;
     }
 
+    const esc = (raw?: string) =>
+      String(raw || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    const safeVoucherNo = esc(savedRequest.voucherNo);
+    const safeOaId = esc(lineRes.oaId);
+
     if (lineRes.sentViaApi) {
       await Swal.fire({
         icon: 'success',
@@ -607,7 +617,7 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
           <div class="text-left text-xs sm:text-sm text-slate-700 space-y-2 leading-relaxed">
             <div class="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900">
               ✓ บันทึกข้อมูลและรูปใบเสร็จเข้าฝ่ายบัญชีแล้ว<br/>
-              ✓ ระบบส่งแจ้งเตือนเข้าห้องแชท <strong>LINE OA ${lineRes.oaId}</strong> อัตโนมัติเรียบร้อย
+              ✓ ระบบส่งแจ้งเตือนเข้าห้องแชท <strong>LINE OA ${safeOaId}</strong> อัตโนมัติเรียบร้อย
             </div>
             <div class="text-xs text-slate-500">
               หากต้องการส่งหลักฐานเพิ่มเติมหรือพูดคุยกับฝ่ายบัญชี สามารถกดเปิดแชทได้จากหน้าจอถัดไป
@@ -637,12 +647,12 @@ export const PublicUrgentExpenseView: React.FC<PublicUrgentExpenseViewProps> = (
       html: `
         <div class="text-left text-xs sm:text-sm text-slate-700 space-y-2.5 leading-relaxed">
           <div class="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs">
-            ✓ ข้อมูลคำขอเบิกและรูปใบเสร็จถูกบันทึกเข้าฝ่ายบัญชีแล้ว<br/>
+            ✓ ข้อมูลคำขอเบิก (${safeVoucherNo}) และรูปใบเสร็จถูกบันทึกเข้าฝ่ายบัญชีแล้ว<br/>
             ${autoCopied ? '✓ คัดลอกข้อความสรุปคำขอไว้ให้ในคลิปบอร์ดแล้ว' : '✓ เตรียมข้อความสำหรับส่งเข้าห้องแชท LINE เรียบร้อย'}
           </div>
           <div class="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-xs space-y-1">
-            <div class="font-bold">ขั้นตอนถัดไป: เปิดแชท LINE OA ${lineRes.oaId}</div>
-            <div>ระบบกำลังจะเปิดแอป LINE พร้อมข้อความคำขอให้คุณกด <strong>"ส่ง"</strong> ในแชท ${lineRes.oaId}</div>
+            <div class="font-bold">ขั้นตอนถัดไป: เปิดแชท LINE OA ${safeOaId}</div>
+            <div>ระบบกำลังจะเปิดแอป LINE พร้อมข้อความคำขอให้คุณกด <strong>"ส่ง"</strong> ในแชท ${safeOaId}</div>
             <div class="font-semibold text-teal-800 pt-1">
               กำลังเปิดแอป LINE อัตโนมัติใน <span id="jkd-line-countdown">3</span> วินาที...
             </div>

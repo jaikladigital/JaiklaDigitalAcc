@@ -2,7 +2,11 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { dispatchEmergencyLineNotification, EmergencyLinePayload } from './server/lineNotify.ts';
+import {
+  dispatchCustomLineMessage,
+  dispatchEmergencyLineNotification,
+  EmergencyLinePayload,
+} from './server/lineNotify.ts';
 import { extractReceiptFromImage, ReceiptExtractError } from './server/receiptExtract.ts';
 import { DbdLookupError, fetchCompanyFromDbd } from './server/dbdSync.ts';
 import { suggestVendorsWithGemini, VendorSuggestError, VendorSuggestInput } from './server/vendorSuggest.ts';
@@ -100,7 +104,22 @@ async function startServer() {
   });
 
   app.post('/api/line-notify', async (req, res) => {
-    const body = (req.body || {}) as Partial<EmergencyLinePayload>;
+    const body = (req.body || {}) as Partial<EmergencyLinePayload> & {
+      mode?: 'emergency' | 'custom';
+      message?: string;
+      customMessage?: string;
+    };
+
+    const customMsgRaw = body.mode === 'custom' ? body.message || body.customMessage : body.customMessage;
+    if (typeof customMsgRaw === 'string' && customMsgRaw.trim().length > 0) {
+      const result = await dispatchCustomLineMessage({
+        message: customMsgRaw,
+        oaId: body.oaId ? String(body.oaId) : '@421khbew',
+      });
+      res.json(result);
+      return;
+    }
+
     if (!body.voucherNo || !body.payerName || !body.description) {
       res.status(400).json({ ok: false, error: 'Missing required emergency cash fields' });
       return;

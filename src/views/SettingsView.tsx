@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Landmark,
   Lock,
+  MessageCircle,
   RefreshCw,
   Save,
   ShieldCheck,
@@ -31,6 +32,7 @@ import {
 import { formatTHB } from '../utils/formatters';
 import { HISTORICAL_OFFICE_ADDRESS_2562_2568 } from '../utils/financialStatements';
 import { closeSwal, showUploadLoading, toastError, toastSuccess } from '../utils/swal';
+import { sendTestLineNotification } from '../utils/lineClient';
 import { formatThaiLineBreaks } from '../utils/thaiText';
 import { JaiklaLogoSVG, JaiklaSignatureSVG, JaiklaStampSVG } from '../components/BrandAssets';
 import { ThaiText } from '../components/ThaiText';
@@ -95,6 +97,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [dbdLoading, setDbdLoading] = useState(false);
   const [dbdError, setDbdError] = useState<string | null>(null);
   const [dbdResult, setDbdResult] = useState<DbdLookupResponse | null>(null);
+  const [testingLine, setTestingLine] = useState(false);
 
   useEffect(() => {
     setForm(company);
@@ -862,14 +865,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <label className="form-label">
                     LINE Official Account ID รับแจ้งเตือนเบิกจ่ายฉุกเฉิน
                   </label>
-                  <input
-                    type="text"
-                    disabled={!isAdmin}
-                    className="form-control font-mono-num"
-                    value={form.lineOaId || '@421khbew'}
-                    onChange={(e) => setForm({ ...form, lineOaId: e.target.value })}
-                    placeholder="@421khbew"
-                  />
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      disabled={!isAdmin}
+                      className="form-control font-mono-num flex-1"
+                      value={form.lineOaId || '@421khbew'}
+                      onChange={(e) => setForm({ ...form, lineOaId: e.target.value })}
+                      placeholder="@421khbew"
+                    />
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        disabled={testingLine}
+                        onClick={async () => {
+                          setTestingLine(true);
+                          try {
+                            await sendTestLineNotification(
+                              'ระบบส่งข้อความแจ้งเตือนไม่ผิดพลาด',
+                              form.lineOaId || '@421khbew'
+                            );
+                          } finally {
+                            setTestingLine(false);
+                          }
+                        }}
+                        className="btn btn-success btn-sm text-white font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap px-3"
+                        style={{ backgroundColor: '#06C755', borderColor: '#06C755' }}
+                      >
+                        <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                        {testingLine ? 'กำลังส่ง...' : 'ทดสอบส่ง LINE'}
+                      </button>
+                    )}
+                  </div>
                   <div className="text-[11px] text-slate-500 mt-1">
                     ค่าเริ่มต้น: @421khbew (ใช้แจ้งเตือนค่าใช้จ่ายเงินสดฉุกเฉินของพนักงานและซัพพลายเยอร์)
                   </div>

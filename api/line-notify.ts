@@ -9,6 +9,9 @@ interface VercelResponseLike {
 }
 
 interface EmergencyLinePayload {
+  mode?: 'emergency' | 'custom';
+  message?: string;
+  customMessage?: string;
   voucherNo: string;
   payerType: 'employee' | 'supplier';
   payerName: string;
@@ -59,6 +62,33 @@ function sanitizeLineOaId(raw?: string): string {
   return cleaned.startsWith('@') ? cleaned : `@${cleaned}`;
 }
 
+function isValidLineImageUrl(rawUrl?: string): rawUrl is string {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith('https://') || trimmed.length > 2000 || /\s/.test(trimmed)) {
+    return false;
+  }
+  const pathOnly = trimmed.split('?')[0].split('#')[0].toLowerCase();
+  if (pathOnly.endsWith('.pdf') || pathOnly.endsWith('.tif') || pathOnly.endsWith('.tiff')) {
+    return false;
+  }
+  return true;
+}
+
+function buildSafeOaDeepLink(oaId: string, fullMessage: string, compactFallback?: string): string {
+  const prefix = `https://line.me/R/oaMessage/${encodeURIComponent(oaId)}/?`;
+  const encodedFull = encodeURIComponent(fullMessage);
+  if (prefix.length + encodedFull.length <= 1850) {
+    return `${prefix}${encodedFull}`;
+  }
+  const candidate = (compactFallback || fullMessage).trim();
+  let shortened = candidate;
+  while (shortened.length > 20 && prefix.length + encodeURIComponent(shortened).length > 1800) {
+    shortened = shortened.slice(0, Math.floor(shortened.length * 0.8));
+  }
+  return `${prefix}${encodeURIComponent(shortened)}`;
+}
+
 function mapStatusLabel(status: EmergencyLinePayload['emergencyStatus']): string {
   switch (status) {
     case 'approved':
@@ -78,6 +108,73 @@ function formatThaiPaymentDate(raw?: string): string {
   return `${match[3]}/${match[2]}/${yearBe}`;
 }
 
+async function dispatchToLineApi(params: {
+  oaId: string;
+  formattedMessage: string;
+  oaDeepLink: string;
+  addFriendLink: string;
+  messages: Array<Record<string, unknown>>;
+  imageAttachedInApi: boolean;
+}) {
+  const accessToken = (process.env.LINE_CHANNEL_ACCESS_TOKEN || '').trim();
+  const targetId = (process.env.LINE_TARGET_ID || '').trim();
+
+  if (!accessToken) {
+    return {
+      ok: true,
+      sentViaApi: false,
+      mode: 'oa_deep_link',
+      oaId: params.oaId,
+      oaDeepLink: params.oaDeepLink,
+      addFriendLink: params.addFriendLink,
+      formattedMessage: params.formattedMessage,
+      imageAttachedInApi: false,
+    };
+  }
+
+  const endpoint = targetId
+    ? 'https://api.line.me/v2/bot/message/push'
+    : 'https://api.line.me/v2/bot/message/broadcast';
+  const requestBody = targetId
+    ? { to: targetId, messages: params.messages }
+    : { messages: params.messages };
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(requestBody),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    return {
+      ok: true,
+      sentViaApi: false,
+      mode: 'oa_deep_link',
+      oaId: params.oaId,
+      oaDeepLink: params.oaDeepLink,
+      addFriendLink: params.addFriendLink,
+      formattedMessage: params.formattedMessage,
+      imageAttachedInApi: false,
+      apiError: `LINE API ${response.status}: ${errText.slice(0, 180)}`,
+    };
+  }
+
+  return {
+    ok: true,
+    sentViaApi: true,
+    mode: targetId ? 'push' : 'broadcast',
+    oaId: params.oaId,
+    oaDeepLink: params.oaDeepLink,
+    addFriendLink: params.addFriendLink,
+    formattedMessage: params.formattedMessage,
+    imageAttachedInApi: params.imageAttachedInApi,
+  };
+}
+
 export default async function handler(req: VercelRequestLike, res: VercelResponseLike) {
   try {
     if (req.method !== 'POST') {
@@ -86,24 +183,40 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
     }
 
     const body = parseBody(req.body);
+    const customMsgRaw = body.mode === 'custom' ? body.message || body.customMessage : body.customMessage;
+    if (typeof customMsgRaw === 'string' && customMsgRaw.trim().length > 0) {
+      const oaId = sanitizeLineOaId(body.oaId ? String(body.oaId) : '@421khbew');
+      const cleanMessage = customMsgRaw.trim().slice(0, 4800);
+      const result = await dispatchToLineApi({
+        oaId,
+        formattedMessage: cleanMessage,
+        oaDeepLink: buildSafeOaDeepLink(oaId, cleanMessage),
+        addFriendLink: `https://line.me/R/ti/p/${encodeURIComponent(oaId)}`,
+        messages: [{ type: 'text', text: cleanMessage }],
+        imageAttachedInApi: false,
+      });
+      res.status(200).json(result);
+      return;
+    }
+
     if (!body.voucherNo || !body.payerName || !body.description) {
       res.status(400).json({ ok: false, error: 'Missing required emergency cash fields' });
       return;
     }
 
     const payload: EmergencyLinePayload = {
-      voucherNo: String(body.voucherNo),
+      voucherNo: String(body.voucherNo).trim(),
       payerType: body.payerType === 'supplier' ? 'supplier' : 'employee',
-      payerName: String(body.payerName),
-      payerPhone: body.payerPhone ? String(body.payerPhone) : undefined,
-      submitterLineId: body.submitterLineId ? String(body.submitterLineId) : undefined,
-      submitterEmail: body.submitterEmail ? String(body.submitterEmail) : undefined,
-      submitterPhone: body.submitterPhone ? String(body.submitterPhone) : undefined,
+      payerName: String(body.payerName).trim(),
+      payerPhone: body.payerPhone ? String(body.payerPhone).trim() : undefined,
+      submitterLineId: body.submitterLineId ? String(body.submitterLineId).trim() : undefined,
+      submitterEmail: body.submitterEmail ? String(body.submitterEmail).trim() : undefined,
+      submitterPhone: body.submitterPhone ? String(body.submitterPhone).trim() : undefined,
       submittedWithoutLogin: Boolean(body.submittedWithoutLogin),
-      projectName: String(body.projectName || 'ทั่วไป'),
-      vendorOrPayee: body.vendorOrPayee ? String(body.vendorOrPayee) : undefined,
-      description: String(body.description),
-      urgencyReason: body.urgencyReason ? String(body.urgencyReason) : undefined,
+      projectName: String(body.projectName || 'ทั่วไป').trim() || 'ทั่วไป',
+      vendorOrPayee: body.vendorOrPayee ? String(body.vendorOrPayee).trim() : undefined,
+      description: String(body.description).trim(),
+      urgencyReason: body.urgencyReason ? String(body.urgencyReason).trim() : undefined,
       amount: Number(body.amount) || 0,
       vatAmount: Number(body.vatAmount) || 0,
       whtAmount: Number(body.whtAmount) || 0,
@@ -113,10 +226,10 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
         body.emergencyStatus === 'approved' || body.emergencyStatus === 'reimbursed'
           ? body.emergencyStatus
           : 'pending_reimburse',
-      imageUrl: body.imageUrl ? String(body.imageUrl) : undefined,
-      extraPhotoUrl: body.extraPhotoUrl ? String(body.extraPhotoUrl) : undefined,
+      imageUrl: body.imageUrl ? String(body.imageUrl).trim() : undefined,
+      extraPhotoUrl: body.extraPhotoUrl ? String(body.extraPhotoUrl).trim() : undefined,
       oaId: body.oaId ? String(body.oaId) : '@421khbew',
-      recordedByEmail: body.recordedByEmail ? String(body.recordedByEmail) : undefined,
+      recordedByEmail: body.recordedByEmail ? String(body.recordedByEmail).trim() : undefined,
     };
 
     const oaId = sanitizeLineOaId(payload.oaId);
@@ -146,7 +259,7 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       payload.whtAmount > 0 ? `• หัก ณ ที่จ่าย: -${formatNumber(payload.whtAmount)} บาท` : '',
       `• ยอดเบิกคืนสุทธิ: ${formatNumber(payload.netPaid)} บาท`,
       `• สถานะ: ${statusText}`,
-      payload.imageUrl && payload.imageUrl.startsWith('https://')
+      isValidLineImageUrl(payload.imageUrl)
         ? `• รูปใบเสร็จ: ${payload.imageUrl}`
         : payload.imageUrl
           ? `• หลักฐานรูปใบเสร็จ: แนบอยู่ในระบบบัญชีแล้ว (เปิดดูในเมนูเบิกจ่ายฉุกเฉิน)`
@@ -160,25 +273,9 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       .filter(Boolean)
       .join('\n');
 
-    const oaDeepLink = `https://line.me/R/oaMessage/${encodeURIComponent(oaId)}/?${encodeURIComponent(formattedMessage)}`;
+    const compactSummary = `เบิกด่วน ${payload.voucherNo} | ${payload.payerName} | สุทธิ ฿${formatNumber(payload.netPaid)} | ${payload.description.slice(0, 80)}`;
+    const oaDeepLink = buildSafeOaDeepLink(oaId, formattedMessage, compactSummary);
     const addFriendLink = `https://line.me/R/ti/p/${encodeURIComponent(oaId)}`;
-
-    const accessToken = (process.env.LINE_CHANNEL_ACCESS_TOKEN || '').trim();
-    const targetId = (process.env.LINE_TARGET_ID || '').trim();
-
-    if (!accessToken) {
-      res.status(200).json({
-        ok: true,
-        sentViaApi: false,
-        mode: 'oa_deep_link',
-        oaId,
-        oaDeepLink,
-        addFriendLink,
-        formattedMessage,
-        imageAttachedInApi: false,
-      });
-      return;
-    }
 
     const messages: Array<Record<string, unknown>> = [
       {
@@ -187,8 +284,8 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       },
     ];
 
-    const httpsImages = [payload.imageUrl, payload.extraPhotoUrl].filter(
-      (u): u is string => Boolean(u && u.startsWith('https://'))
+    const httpsImages = [payload.imageUrl, payload.extraPhotoUrl].filter((u): u is string =>
+      isValidLineImageUrl(u)
     );
     for (const imgUrl of httpsImages.slice(0, 2)) {
       messages.push({
@@ -198,46 +295,15 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       });
     }
 
-    const endpoint = targetId
-      ? 'https://api.line.me/v2/bot/message/push'
-      : 'https://api.line.me/v2/bot/message/broadcast';
-    const requestBody = targetId ? { to: targetId, messages } : { messages };
-
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${accessToken}`,
-      },
-      body: JSON.stringify(requestBody),
-    });
-
-    if (!response.ok) {
-      const errText = await response.text();
-      res.status(200).json({
-        ok: true,
-        sentViaApi: false,
-        mode: 'oa_deep_link',
-        oaId,
-        oaDeepLink,
-        addFriendLink,
-        formattedMessage,
-        imageAttachedInApi: false,
-        apiError: `LINE API ${response.status}: ${errText.slice(0, 180)}`,
-      });
-      return;
-    }
-
-    res.status(200).json({
-      ok: true,
-      sentViaApi: true,
-      mode: targetId ? 'push' : 'broadcast',
+    const result = await dispatchToLineApi({
       oaId,
+      formattedMessage,
       oaDeepLink,
       addFriendLink,
-      formattedMessage,
+      messages,
       imageAttachedInApi: httpsImages.length > 0,
     });
+    res.status(200).json(result);
   } catch (err) {
     res.status(500).json({
       ok: false,

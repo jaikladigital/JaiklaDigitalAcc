@@ -33,6 +33,7 @@ export interface LineNotifyResult {
   formattedMessage: string;
   imageAttachedInApi: boolean;
   apiError?: string;
+  error?: string;
 }
 
 function formatNumber(n: number): string {
@@ -47,6 +48,33 @@ function sanitizeLineOaId(raw?: string): string {
   const cleaned = (raw || '@421khbew').trim();
   if (!cleaned) return '@421khbew';
   return cleaned.startsWith('@') ? cleaned : `@${cleaned}`;
+}
+
+function isValidLineImageUrl(rawUrl?: string): rawUrl is string {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith('https://') || trimmed.length > 2000 || /\s/.test(trimmed)) {
+    return false;
+  }
+  const pathOnly = trimmed.split('?')[0].split('#')[0].toLowerCase();
+  if (pathOnly.endsWith('.pdf') || pathOnly.endsWith('.tif') || pathOnly.endsWith('.tiff')) {
+    return false;
+  }
+  return true;
+}
+
+function buildSafeOaDeepLink(oaId: string, fullMessage: string, compactFallback?: string): string {
+  const prefix = `https://line.me/R/oaMessage/${encodeURIComponent(oaId)}/?`;
+  const encodedFull = encodeURIComponent(fullMessage);
+  if (prefix.length + encodedFull.length <= 1850) {
+    return `${prefix}${encodedFull}`;
+  }
+  const candidate = (compactFallback || fullMessage).trim();
+  let shortened = candidate;
+  while (shortened.length > 20 && prefix.length + encodeURIComponent(shortened).length > 1800) {
+    shortened = shortened.slice(0, Math.floor(shortened.length * 0.8));
+  }
+  return `${prefix}${encodeURIComponent(shortened)}`;
 }
 
 function mapStatusLabel(status: EmergencyLinePayload['emergencyStatus']): string {
@@ -68,56 +96,14 @@ function formatThaiPaymentDate(raw?: string): string {
   return `${match[3]}/${match[2]}/${yearBe}`;
 }
 
-export function buildEmergencyPlainMessage(payload: EmergencyLinePayload): string {
-  const payerBadge = payload.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน';
-  const statusText = mapStatusLabel(payload.emergencyStatus);
-  const phone = payload.submitterPhone || payload.payerPhone || '';
-  const contactParts = [
-    payload.submitterLineId ? `LINE ID: ${payload.submitterLineId}` : '',
-    phone ? `โทร: ${phone}` : '',
-    payload.submitterEmail ? `อีเมล: ${payload.submitterEmail}` : '',
-  ].filter(Boolean);
-
-  const lines = [
-    `🚨 แจ้งเตือนเบิกจ่ายเงินสดฉุกเฉิน (${payload.voucherNo})${payload.submittedWithoutLogin ? ' [ส่งด่วนไม่ต้องล็อกอิน]' : ''}`,
-    `บริษัท ใจกล้า ดิจิตอล จำกัด`,
-    `--------------------------`,
-    `• ประเภทผู้สำรองจ่าย: ${payerBadge}`,
-    `• ชื่อผู้สำรองจ่าย: ${payload.payerName}`,
-    contactParts.length > 0 ? `• ช่องทางติดต่อกลับ: ${contactParts.join(' | ')}` : '',
-    `• โครงการ / Event: ${payload.projectName}`,
-    payload.vendorOrPayee ? `• ร้านค้า / ผู้รับเงินปลายทาง: ${payload.vendorOrPayee}` : '',
-    `• รายการค่าใช้จ่าย: ${payload.description}`,
-    payload.urgencyReason ? `• เหตุผลฉุกเฉิน: ${payload.urgencyReason}` : '',
-    `• วันที่จ่ายเงินสด: ${formatThaiPaymentDate(payload.paymentDate)}`,
-    `• ยอดก่อนภาษี: ${formatNumber(payload.amount)} บาท`,
-    payload.vatAmount > 0 ? `• VAT: ${formatNumber(payload.vatAmount)} บาท` : '',
-    payload.whtAmount > 0 ? `• หัก ณ ที่จ่าย: -${formatNumber(payload.whtAmount)} บาท` : '',
-    `• ยอดเบิกคืนสุทธิ: ${formatNumber(payload.netPaid)} บาท`,
-    `• สถานะ: ${statusText}`,
-    payload.imageUrl && payload.imageUrl.startsWith('https://')
-      ? `• รูปใบเสร็จ: ${payload.imageUrl}`
-      : payload.imageUrl
-        ? `• หลักฐานรูปใบเสร็จ: แนบอยู่ในระบบบัญชีแล้ว (เปิดดูในเมนูเบิกจ่ายฉุกเฉิน)`
-        : `• หลักฐานรูปใบเสร็จ: ยังไม่แนบรูป`,
-    payload.recordedByEmail
-      ? `• บันทึกโดย: ${payload.recordedByEmail}`
-      : payload.submittedWithoutLogin
-        ? `• ช่องทางส่ง: ฟอร์มด่วนหน้างาน (รออนุมัติในระบบ)`
-        : '',
-  ].filter(Boolean);
-
-  return lines.join('\n');
-}
-
-export async function dispatchEmergencyLineNotification(
-  payload: EmergencyLinePayload
-): Promise<LineNotifyResult> {
-  const oaId = sanitizeLineOaId(payload.oaId);
-  const formattedMessage = buildEmergencyPlainMessage(payload);
-  const oaDeepLink = `https://line.me/R/oaMessage/${encodeURIComponent(oaId)}/?${encodeURIComponent(formattedMessage)}`;
-  const addFriendLink = `https://line.me/R/ti/p/${encodeURIComponent(oaId)}`;
-
+async function sendLineApiMessages(params: {
+  oaId: string;
+  formattedMessage: string;
+  oaDeepLink: string;
+  addFriendLink: string;
+  messages: Array<Record<string, unknown>>;
+  imageAttachedInApi: boolean;
+}): Promise<LineNotifyResult> {
   const accessToken = (process.env.LINE_CHANNEL_ACCESS_TOKEN || '').trim();
   const targetId = (process.env.LINE_TARGET_ID || '').trim();
 
@@ -126,16 +112,176 @@ export async function dispatchEmergencyLineNotification(
       ok: true,
       sentViaApi: false,
       mode: 'oa_deep_link',
-      oaId,
-      oaDeepLink,
-      addFriendLink,
-      formattedMessage,
+      oaId: params.oaId,
+      oaDeepLink: params.oaDeepLink,
+      addFriendLink: params.addFriendLink,
+      formattedMessage: params.formattedMessage,
       imageAttachedInApi: false,
     };
   }
 
+  const endpoint = targetId
+    ? 'https://api.line.me/v2/bot/message/push'
+    : 'https://api.line.me/v2/bot/message/broadcast';
+
+  const requestBody = targetId
+    ? { to: targetId, messages: params.messages }
+    : { messages: params.messages };
+
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify(requestBody),
+    });
+
+    if (!response.ok) {
+      const errText = await response.text();
+      return {
+        ok: true,
+        sentViaApi: false,
+        mode: 'oa_deep_link',
+        oaId: params.oaId,
+        oaDeepLink: params.oaDeepLink,
+        addFriendLink: params.addFriendLink,
+        formattedMessage: params.formattedMessage,
+        imageAttachedInApi: false,
+        apiError: `LINE API ${response.status}: ${errText.slice(0, 180)}`,
+      };
+    }
+
+    return {
+      ok: true,
+      sentViaApi: true,
+      mode: targetId ? 'push' : 'broadcast',
+      oaId: params.oaId,
+      oaDeepLink: params.oaDeepLink,
+      addFriendLink: params.addFriendLink,
+      formattedMessage: params.formattedMessage,
+      imageAttachedInApi: params.imageAttachedInApi,
+    };
+  } catch (err) {
+    return {
+      ok: true,
+      sentViaApi: false,
+      mode: 'oa_deep_link',
+      oaId: params.oaId,
+      oaDeepLink: params.oaDeepLink,
+      addFriendLink: params.addFriendLink,
+      formattedMessage: params.formattedMessage,
+      imageAttachedInApi: false,
+      apiError: err instanceof Error ? err.message : 'Network error calling LINE API',
+    };
+  }
+}
+
+export function buildEmergencyPlainMessage(payload: EmergencyLinePayload): string {
   const payerBadge = payload.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน';
   const statusText = mapStatusLabel(payload.emergencyStatus);
+  const phone = (payload.submitterPhone || payload.payerPhone || '').trim();
+  const submitterLineId = (payload.submitterLineId || '').trim();
+  const submitterEmail = (payload.submitterEmail || '').trim();
+  const contactParts = [
+    submitterLineId ? `LINE ID: ${submitterLineId}` : '',
+    phone ? `โทร: ${phone}` : '',
+    submitterEmail ? `อีเมล: ${submitterEmail}` : '',
+  ].filter(Boolean);
+
+  const cleanImageUrl = typeof payload.imageUrl === 'string' ? payload.imageUrl.trim() : '';
+
+  const lines = [
+    `🚨 แจ้งเตือนเบิกจ่ายเงินสดฉุกเฉิน (${payload.voucherNo.trim()})${payload.submittedWithoutLogin ? ' [ส่งด่วนไม่ต้องล็อกอิน]' : ''}`,
+    `บริษัท ใจกล้า ดิจิตอล จำกัด`,
+    `--------------------------`,
+    `• ประเภทผู้สำรองจ่าย: ${payerBadge}`,
+    `• ชื่อผู้สำรองจ่าย: ${payload.payerName.trim()}`,
+    contactParts.length > 0 ? `• ช่องทางติดต่อกลับ: ${contactParts.join(' | ')}` : '',
+    `• โครงการ / Event: ${(payload.projectName || 'ทั่วไป').trim() || 'ทั่วไป'}`,
+    payload.vendorOrPayee?.trim() ? `• ร้านค้า / ผู้รับเงินปลายทาง: ${payload.vendorOrPayee.trim()}` : '',
+    `• รายการค่าใช้จ่าย: ${payload.description.trim()}`,
+    payload.urgencyReason?.trim() ? `• เหตุผลฉุกเฉิน: ${payload.urgencyReason.trim()}` : '',
+    `• วันที่จ่ายเงินสด: ${formatThaiPaymentDate(payload.paymentDate)}`,
+    `• ยอดก่อนภาษี: ${formatNumber(payload.amount)} บาท`,
+    payload.vatAmount > 0 ? `• VAT: ${formatNumber(payload.vatAmount)} บาท` : '',
+    payload.whtAmount > 0 ? `• หัก ณ ที่จ่าย: -${formatNumber(payload.whtAmount)} บาท` : '',
+    `• ยอดเบิกคืนสุทธิ: ${formatNumber(payload.netPaid)} บาท`,
+    `• สถานะ: ${statusText}`,
+    isValidLineImageUrl(cleanImageUrl)
+      ? `• รูปใบเสร็จ: ${cleanImageUrl}`
+      : cleanImageUrl
+        ? `• หลักฐานรูปใบเสร็จ: แนบอยู่ในระบบบัญชีแล้ว (เปิดดูในเมนูเบิกจ่ายฉุกเฉิน)`
+        : `• หลักฐานรูปใบเสร็จ: ยังไม่แนบรูป`,
+    payload.recordedByEmail?.trim()
+      ? `• บันทึกโดย: ${payload.recordedByEmail.trim()}`
+      : payload.submittedWithoutLogin
+        ? `• ช่องทางส่ง: ฟอร์มด่วนหน้างาน (รออนุมัติในระบบ)`
+        : '',
+  ].filter(Boolean);
+
+  return lines.join('\n');
+}
+
+export async function dispatchCustomLineMessage(params: {
+  message: string;
+  oaId?: string;
+}): Promise<LineNotifyResult> {
+  const oaId = sanitizeLineOaId(params.oaId);
+  const cleanMessage = (params.message || '').trim().slice(0, 4800);
+  const addFriendLink = `https://line.me/R/ti/p/${encodeURIComponent(oaId)}`;
+
+  if (!cleanMessage) {
+    return {
+      ok: false,
+      sentViaApi: false,
+      mode: 'oa_deep_link',
+      oaId,
+      oaDeepLink: buildSafeOaDeepLink(oaId, 'ทดสอบแจ้งเตือน'),
+      addFriendLink,
+      formattedMessage: '',
+      imageAttachedInApi: false,
+      error: 'กรุณาระบุข้อความที่ต้องการส่ง',
+    };
+  }
+
+  const oaDeepLink = buildSafeOaDeepLink(oaId, cleanMessage);
+  return sendLineApiMessages({
+    oaId,
+    formattedMessage: cleanMessage,
+    oaDeepLink,
+    addFriendLink,
+    messages: [{ type: 'text', text: cleanMessage }],
+    imageAttachedInApi: false,
+  });
+}
+
+export async function dispatchEmergencyLineNotification(
+  payload: EmergencyLinePayload
+): Promise<LineNotifyResult> {
+  const oaId = sanitizeLineOaId(payload.oaId);
+  const formattedMessage = buildEmergencyPlainMessage(payload);
+  const compactSummary = `เบิกด่วน ${payload.voucherNo.trim()} | ${payload.payerName.trim()} | สุทธิ ฿${formatNumber(payload.netPaid)} | ${payload.description.trim().slice(0, 80)}`;
+  const oaDeepLink = buildSafeOaDeepLink(oaId, formattedMessage, compactSummary);
+  const addFriendLink = `https://line.me/R/ti/p/${encodeURIComponent(oaId)}`;
+
+  const payerBadge = payload.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน';
+  const statusText = mapStatusLabel(payload.emergencyStatus);
+  const cleanVoucher = payload.voucherNo.trim() || 'ECV';
+  const cleanPayer = payload.payerName.trim() || '-';
+  const cleanProject = (payload.projectName || 'ทั่วไป').trim() || 'ทั่วไป';
+  const cleanDesc = payload.description.trim() || '-';
+  const cleanUrgency = (payload.urgencyReason || '').trim();
+  const contactText = [
+    payload.submitterLineId?.trim() ? `LINE ${payload.submitterLineId.trim()}` : '',
+    (payload.submitterPhone || payload.payerPhone || '').trim()
+      ? `โทร ${(payload.submitterPhone || payload.payerPhone || '').trim()}`
+      : '',
+    payload.submitterEmail?.trim() || '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   const flexBubble: Record<string, unknown> = {
     type: 'bubble',
@@ -155,7 +301,7 @@ export async function dispatchEmergencyLineNotification(
         },
         {
           type: 'text',
-          text: `${payload.voucherNo} · ฿${formatNumber(payload.netPaid)}`,
+          text: `${cleanVoucher} · ฿${formatNumber(payload.netPaid)}`,
           color: '#FFFFFF',
           size: 'lg',
           weight: 'bold',
@@ -171,21 +317,17 @@ export async function dispatchEmergencyLineNotification(
       contents: [
         {
           type: 'text',
-          text: `${payerBadge}: ${payload.payerName}`,
+          text: `${payerBadge}: ${cleanPayer}`,
           weight: 'bold',
           size: 'sm',
           wrap: true,
           color: '#0F172A',
         },
-        ...((payload.submitterLineId || payload.submitterPhone || payload.payerPhone || payload.submitterEmail)
+        ...(contactText
           ? [
               {
                 type: 'text',
-                text: `ติดต่อกลับ: ${[
-                  payload.submitterLineId ? `LINE ${payload.submitterLineId}` : '',
-                  (payload.submitterPhone || payload.payerPhone) ? `โทร ${payload.submitterPhone || payload.payerPhone}` : '',
-                  payload.submitterEmail || '',
-                ].filter(Boolean).join(' · ')}`,
+                text: `ติดต่อกลับ: ${contactText}`,
                 size: 'xs',
                 wrap: true,
                 color: '#0369A1',
@@ -194,7 +336,7 @@ export async function dispatchEmergencyLineNotification(
           : []),
         {
           type: 'text',
-          text: `โครงการ: ${payload.projectName}`,
+          text: `โครงการ: ${cleanProject}`,
           size: 'xs',
           wrap: true,
           color: '#475569',
@@ -205,17 +347,17 @@ export async function dispatchEmergencyLineNotification(
         },
         {
           type: 'text',
-          text: `รายการ: ${payload.description}`,
+          text: `รายการ: ${cleanDesc}`,
           size: 'sm',
           wrap: true,
           color: '#1E293B',
           margin: 'sm',
         },
-        ...(payload.urgencyReason
+        ...(cleanUrgency
           ? [
               {
                 type: 'text',
-                text: `เหตุผลฉุกเฉิน: ${payload.urgencyReason}`,
+                text: `เหตุผลฉุกเฉิน: ${cleanUrgency}`,
                 size: 'xs',
                 wrap: true,
                 color: '#B91C1C',
@@ -228,7 +370,14 @@ export async function dispatchEmergencyLineNotification(
           margin: 'md',
           contents: [
             { type: 'text', text: 'วันที่จ่าย', size: 'xs', color: '#64748B', flex: 2 },
-            { type: 'text', text: formatThaiPaymentDate(payload.paymentDate), size: 'xs', color: '#0F172A', flex: 3, align: 'end' },
+            {
+              type: 'text',
+              text: formatThaiPaymentDate(payload.paymentDate),
+              size: 'xs',
+              color: '#0F172A',
+              flex: 3,
+              align: 'end',
+            },
           ],
         },
         {
@@ -236,7 +385,16 @@ export async function dispatchEmergencyLineNotification(
           layout: 'baseline',
           contents: [
             { type: 'text', text: 'สถานะ', size: 'xs', color: '#64748B', flex: 2 },
-            { type: 'text', text: statusText, size: 'xs', weight: 'bold', color: '#1D4ED8', flex: 4, align: 'end', wrap: true },
+            {
+              type: 'text',
+              text: statusText,
+              size: 'xs',
+              weight: 'bold',
+              color: '#1D4ED8',
+              flex: 4,
+              align: 'end',
+              wrap: true,
+            },
           ],
         },
       ],
@@ -246,14 +404,14 @@ export async function dispatchEmergencyLineNotification(
   const messages: Array<Record<string, unknown>> = [
     {
       type: 'flex',
-      altText: formattedMessage.slice(0, 380),
+      altText: formattedMessage.slice(0, 380) || `แจ้งเตือนเงินสดฉุกเฉิน (${cleanVoucher})`,
       contents: flexBubble,
     },
   ];
 
-  const httpsImages = [payload.imageUrl, payload.extraPhotoUrl].filter(
-    (u): u is string => Boolean(u && u.startsWith('https://'))
-  );
+  const httpsImages = [payload.imageUrl, payload.extraPhotoUrl]
+    .map((u) => (typeof u === 'string' ? u.trim() : ''))
+    .filter((u): u is string => isValidLineImageUrl(u));
 
   for (const imgUrl of httpsImages.slice(0, 2)) {
     messages.push({
@@ -263,58 +421,12 @@ export async function dispatchEmergencyLineNotification(
     });
   }
 
-  const endpoint = targetId
-    ? 'https://api.line.me/v2/bot/message/push'
-    : 'https://api.line.me/v2/bot/message/broadcast';
-
-  const requestBody = targetId ? { to: targetId, messages } : { messages };
-
-  try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${accessToken}`,
-      },
-      body: JSON.stringify(requestBody),
-    });
-
-    if (!response.ok) {
-      const errText = await response.text();
-      return {
-        ok: true,
-        sentViaApi: false,
-        mode: 'oa_deep_link',
-        oaId,
-        oaDeepLink,
-        addFriendLink,
-        formattedMessage,
-        imageAttachedInApi: false,
-        apiError: `LINE API ${response.status}: ${errText.slice(0, 180)}`,
-      };
-    }
-
-    return {
-      ok: true,
-      sentViaApi: true,
-      mode: targetId ? 'push' : 'broadcast',
-      oaId,
-      oaDeepLink,
-      addFriendLink,
-      formattedMessage,
-      imageAttachedInApi: httpsImages.length > 0,
-    };
-  } catch (err) {
-    return {
-      ok: true,
-      sentViaApi: false,
-      mode: 'oa_deep_link',
-      oaId,
-      oaDeepLink,
-      addFriendLink,
-      formattedMessage,
-      imageAttachedInApi: false,
-      apiError: err instanceof Error ? err.message : 'Network error calling LINE API',
-    };
-  }
+  return sendLineApiMessages({
+    oaId,
+    formattedMessage,
+    oaDeepLink,
+    addFriendLink,
+    messages,
+    imageAttachedInApi: httpsImages.length > 0,
+  });
 }
