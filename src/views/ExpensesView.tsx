@@ -23,8 +23,8 @@ import {
   Plus,
   Printer,
   Receipt,
+  RotateCcw,
   ScanLine,
-  Search,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -124,6 +124,21 @@ import {
   exportVatPurchaseReportExcel,
   resolveExpenseVatBreakdown,
 } from '../utils/vatCompliance';
+import {
+  DEFAULT_EXPENSES_GROUP_OPTIONS,
+  LedgerFilterGroupBar,
+  LedgerGroupHeaderContent,
+} from '../components/LedgerFilterGroupBar';
+import {
+  LedgerDateFilter,
+  LedgerGroupByOption,
+  LedgerSortOption,
+  exportFilteredExpensesExcel,
+  extractAvailableDateChoices,
+  groupLedgerItems,
+  inferExpenseCategoryLabel,
+  matchesDateFilter,
+} from '../utils/expenseGrouping';
 
 interface ExpensesViewProps {
   expenses: Expense[];
@@ -155,7 +170,16 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   const [vatPeriod, setVatPeriod] = useState<string>(getMonthYearFromDate(getTodayISO()));
   const [search, setSearch] = useState('');
   const [filterProjectId, setFilterProjectId] = useState('all');
+  const [filterCategory, setFilterCategory] = useState('all');
   const [filterVatTreatment, setFilterVatTreatment] = useState<'all' | VatTreatment>('all');
+  const [dateFilter, setDateFilter] = useState<LedgerDateFilter>({
+    year: 'all',
+    month: 'all',
+    exactDate: '',
+  });
+  const [sortBy, setSortBy] = useState<LedgerSortOption>('date_desc');
+  const [groupBy, setGroupBy] = useState<LedgerGroupByOption>('none');
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [showModal, setShowModal] = useState(false);
   const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
   const [showScannerModal, setShowScannerModal] = useState(false);
@@ -228,23 +252,117 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   });
   const [amountInput, setAmountInput] = useState<string>('');
 
+  const availableExpenseDateChoices = useMemo(
+    () => extractAvailableDateChoices(expenses.map((e) => e.paymentDate)),
+    [expenses]
+  );
+
+  const expenseCategoryFilterOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const e of expenses) {
+      const cat = inferExpenseCategoryLabel({
+        categoryName: e.categoryName,
+        description: e.description,
+        vendorName: e.supplierName,
+        projectName: e.eventName,
+      });
+      counts.set(cat, (counts.get(cat) || 0) + 1);
+    }
+    return [
+      { value: 'all', label: 'ทุกประเภทค่าใช้จ่าย' },
+      ...Array.from(counts.entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'th'))
+        .map(([cat, count]) => ({ value: cat, label: `${cat} (${count})` })),
+    ];
+  }, [expenses]);
+
   const filteredExpenses = useMemo(() => {
     const q = search.trim().toLowerCase();
     return expenses.filter((e) => {
       if (filterProjectId !== 'all' && e.projectId !== filterProjectId) return false;
+      if (filterCategory !== 'all') {
+        const cat = inferExpenseCategoryLabel({
+          categoryName: e.categoryName,
+          description: e.description,
+          vendorName: e.supplierName,
+          projectName: e.eventName,
+        });
+        if (cat !== filterCategory) return false;
+      }
       if (filterVatTreatment !== 'all') {
         const vb = resolveExpenseVatBreakdown(e);
         if (vb.treatment !== filterVatTreatment) return false;
       }
+      if (!matchesDateFilter(e.paymentDate, dateFilter)) return false;
       if (!q) return true;
       return (
         e.eventName.toLowerCase().includes(q) ||
         e.supplierName.toLowerCase().includes(q) ||
+        (e.payerName || '').toLowerCase().includes(q) ||
         e.description.toLowerCase().includes(q) ||
+        (e.categoryName || '').toLowerCase().includes(q) ||
         (e.emergencyVoucherNo || '').toLowerCase().includes(q)
       );
     });
-  }, [expenses, search, filterProjectId, filterVatTreatment]);
+  }, [expenses, search, filterProjectId, filterCategory, filterVatTreatment, dateFilter]);
+
+  const expenseAccessors = useMemo(
+    () => ({
+      getDate: (e: Expense) => e.paymentDate,
+      getTimestampMs: (e: Expense) => (e.createdAt?.toMillis ? e.createdAt.toMillis() : 0),
+      getNetAmount: (e: Expense) => e.netPaid || 0,
+      getBaseAmount: (e: Expense) => e.amount || 0,
+      getClaimableVat: (e: Expense) => resolveExpenseVatBreakdown(e).claimableVat,
+      getWhtAmount: (e: Expense) => e.whtAmount || 0,
+      getCategory: (e: Expense) =>
+        inferExpenseCategoryLabel({
+          categoryName: e.categoryName,
+          description: e.description,
+          vendorName: e.supplierName,
+          projectName: e.eventName,
+        }),
+      getRequesterKey: (e: Expense) =>
+        (e.payerName || e.supplierName || '').trim().toLowerCase() || 'unknown',
+      getRequesterLabel: (e: Expense) =>
+        (e.payerName || e.supplierName || '').trim() || 'ไม่ระบุผู้เบิก',
+      getVendor: (e: Expense) => (e.supplierName || '').trim() || 'ไม่ระบุร้านค้า / ผู้รับเงิน',
+      getProject: (e: Expense) => (e.eventName || '').trim() || 'ค่าใช้จ่ายทั่วไป',
+      isPending: () => false,
+    }),
+    []
+  );
+
+  const groupedExpenses = useMemo(
+    () => groupLedgerItems(filteredExpenses, groupBy, sortBy, expenseAccessors),
+    [filteredExpenses, groupBy, sortBy, expenseAccessors]
+  );
+
+  const sortedFlatExpenses = useMemo(
+    () => groupedExpenses.flatMap((g) => g.items),
+    [groupedExpenses]
+  );
+
+  const expensesHasActiveFilters =
+    Boolean(search.trim()) ||
+    filterProjectId !== 'all' ||
+    filterCategory !== 'all' ||
+    filterVatTreatment !== 'all' ||
+    dateFilter.year !== 'all' ||
+    dateFilter.month !== 'all' ||
+    Boolean(dateFilter.exactDate) ||
+    groupBy !== 'none' ||
+    sortBy !== 'date_desc';
+
+  const resetExpensesFilters = () => {
+    setSearch('');
+    setFilterProjectId('all');
+    setFilterCategory('all');
+    setFilterVatTreatment('all');
+    setDateFilter({ year: 'all', month: 'all', exactDate: '' });
+    setSortBy('date_desc');
+    setGroupBy('none');
+    setCollapsedGroups({});
+  };
 
   const totals = useMemo(() => {
     return filteredExpenses.reduce(
@@ -1017,44 +1135,96 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
 
       {subTab === 'list' ? (
         <>
-          {/* Filter & Totals Bar */}
-          <div className="figma-card p-3.5 sm:p-4 space-y-3">
-            <div className="flex flex-col md:flex-row md:items-center gap-2.5">
-              <div className="relative w-full md:flex-1 md:max-w-sm">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  className="form-control !pl-9"
-                  placeholder="ค้นหารายการ, ซัพพลายเยอร์, Event..."
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                />
-              </div>
-              <select
-                className="form-select w-full md:w-auto md:min-w-[200px]"
-                value={filterProjectId}
-                onChange={(e) => setFilterProjectId(e.target.value)}
-              >
-                <option value="all">ทุกโปรเจกต์ / Event ({projects.length})</option>
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.eventName}
-                  </option>
-                ))}
-              </select>
-              <select
-                className="form-select w-full md:w-auto md:min-w-[190px]"
-                value={filterVatTreatment}
-                onChange={(e) => setFilterVatTreatment(e.target.value as 'all' | VatTreatment)}
-              >
-                <option value="all">ทุกสถานะ VAT ซื้อ</option>
-                <option value="deductible">VAT เคลมได้ (ภ.พ.30)</option>
-                <option value="non_deductible">VAT ต้องห้าม (รวมรายจ่าย)</option>
-                <option value="none">ไม่มี VAT (0%)</option>
-              </select>
-            </div>
+          {/* Filter, Multi-Level Date (Year/Month/Day), Sort, Grouping & Export */}
+          <div className="space-y-3">
+            <LedgerFilterGroupBar
+              search={search}
+              onSearchChange={setSearch}
+              searchPlaceholder="ค้นหารายการ, ร้านค้า, ผู้เบิก, โปรเจกต์, เลขที่ ECV..."
+              dateFilter={dateFilter}
+              onDateFilterChange={setDateFilter}
+              availableYears={availableExpenseDateChoices.years}
+              availableMonths={availableExpenseDateChoices.months}
+              sortBy={sortBy}
+              onSortByChange={setSortBy}
+              groupBy={groupBy}
+              onGroupByChange={(g) => {
+                setGroupBy(g);
+                setCollapsedGroups({});
+              }}
+              groupOptions={DEFAULT_EXPENSES_GROUP_OPTIONS}
+              extraFilters={[
+                {
+                  id: 'expense-project',
+                  label: 'โปรเจกต์ / Event',
+                  value: filterProjectId,
+                  onChange: setFilterProjectId,
+                  minWidthClass: 'lg:min-w-[195px]',
+                  options: [
+                    { value: 'all', label: `ทุกโปรเจกต์ / Event (${projects.length})` },
+                    ...projects.map((p) => ({ value: p.id, label: p.eventName })),
+                  ],
+                },
+                {
+                  id: 'expense-category',
+                  label: 'ประเภทค่าใช้จ่าย',
+                  value: filterCategory,
+                  onChange: setFilterCategory,
+                  minWidthClass: 'lg:min-w-[195px]',
+                  options: expenseCategoryFilterOptions,
+                },
+                {
+                  id: 'expense-vat',
+                  label: 'สถานะ VAT ซื้อ',
+                  value: filterVatTreatment,
+                  onChange: (val) => setFilterVatTreatment(val as 'all' | VatTreatment),
+                  minWidthClass: 'lg:min-w-[180px]',
+                  options: [
+                    { value: 'all', label: 'ทุกสถานะ VAT ซื้อ' },
+                    { value: 'deductible', label: 'VAT เคลมได้ (ภ.พ.30)' },
+                    { value: 'non_deductible', label: 'VAT ต้องห้าม (รวมจ่าย)' },
+                    { value: 'none', label: 'ไม่มี VAT (0%)' },
+                  ],
+                },
+              ]}
+              totalRawCount={expenses.length}
+              filteredCount={filteredExpenses.length}
+              filteredNetTotal={totals.netPaid}
+              groupCount={groupedExpenses.length}
+              allCollapsed={
+                groupBy !== 'none' &&
+                groupedExpenses.length > 0 &&
+                groupedExpenses.every((g) => Boolean(collapsedGroups[g.key]))
+              }
+              onToggleCollapseAll={() => {
+                const allCurCollapsed = groupedExpenses.every((g) =>
+                  Boolean(collapsedGroups[g.key])
+                );
+                const next: Record<string, boolean> = {};
+                if (!allCurCollapsed) {
+                  for (const g of groupedExpenses) next[g.key] = true;
+                }
+                setCollapsedGroups(next);
+              }}
+              hasActiveFilters={expensesHasActiveFilters}
+              onResetFilters={resetExpensesFilters}
+              onExportExcel={() =>
+                exportFilteredExpensesExcel(sortedFlatExpenses, company, {
+                  filePrefix: 'Jaikla_Expenses',
+                  sheetName: 'Expenses Ledger',
+                  periodNote:
+                    dateFilter.exactDate ||
+                    (dateFilter.month !== 'all'
+                      ? dateFilter.month
+                      : dateFilter.year !== 'all'
+                        ? `ปี ${dateFilter.year}`
+                        : 'ทั้งหมด'),
+                })
+              }
+            />
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:flex lg:flex-wrap items-center gap-x-5 gap-y-2 pt-3 border-t border-slate-100 text-xs font-mono-num">
+            {/* Tax & Accounting Summary Strip */}
+            <div className="figma-card px-4 py-3 grid grid-cols-2 sm:grid-cols-3 lg:flex lg:flex-wrap items-center gap-x-5 gap-y-2 text-xs font-mono-num">
               <div>
                 <span className="text-slate-500">มูลค่าก่อน VAT: </span>
                 <strong className="text-slate-900">฿{formatTHB(totals.preVatBase)}</strong>
@@ -1087,180 +1257,230 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
             {/* Mobile Card List */}
             <div className="md:hidden divide-y divide-slate-200">
               {filteredExpenses.length === 0 ? (
-                <div className="text-center py-10 px-4 text-sm text-slate-500">
-                  <Receipt className="w-8 h-8 mx-auto mb-2 text-slate-300" />
-                  ยังไม่มีรายการรายจ่ายโครงการ
+                <div className="text-center py-10 px-4 text-sm text-slate-500 space-y-2.5">
+                  <Receipt className="w-8 h-8 mx-auto text-slate-300" />
+                  <div>
+                    {expenses.length === 0
+                      ? 'ยังไม่มีรายการรายจ่ายโครงการ'
+                      : 'ไม่พบรายการรายจ่ายตามเงื่อนไขที่กรอง'}
+                  </div>
+                  {expensesHasActiveFilters && (
+                    <button
+                      type="button"
+                      onClick={resetExpensesFilters}
+                      className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      ล้างตัวกรอง
+                    </button>
+                  )}
                 </div>
               ) : (
-                filteredExpenses.map((e) => {
-                  const audit = auditExpenseWht(e, suppliers);
-                  const vb = resolveExpenseVatBreakdown(e);
+                groupedExpenses.map((group) => {
+                  const isCollapsed = groupBy !== 'none' && Boolean(collapsedGroups[group.key]);
                   return (
-                    <div key={e.id} className="p-4 space-y-2.5">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 font-mono-num">
-                            <span>{formatShortDate(e.paymentDate)}</span>
-                            {e.isEmergencyCash && (
-                              <span className="text-[10.5px] font-bold px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">
-                                เงินสดฉุกเฉิน {e.emergencyVoucherNo || ''}
-                              </span>
-                            )}
-                          </div>
-                          <div className="font-semibold text-sm text-slate-900 thai-prose mt-0.5">
-                            {formatThaiLineBreaks(e.eventName)}
-                          </div>
-                          <div className="text-xs text-slate-600 thai-prose">
-                            {formatThaiLineBreaks(e.description)}
-                          </div>
+                    <React.Fragment key={group.key}>
+                      {groupBy !== 'none' && (
+                        <div className="bg-slate-100/90 px-4 py-2.5">
+                          <LedgerGroupHeaderContent
+                            groupBy={groupBy}
+                            title={group.title}
+                            itemCount={group.items.length}
+                            totalNet={group.totalNet}
+                            collapsed={isCollapsed}
+                            onToggle={() =>
+                              setCollapsedGroups((prev) => ({
+                                ...prev,
+                                [group.key]: !prev[group.key],
+                              }))
+                            }
+                          />
                         </div>
-                        <div className="text-end shrink-0 font-mono-num">
-                          <div className="text-xs text-slate-500">จ่ายสุทธิ</div>
-                          <div className="text-base font-bold text-slate-900">
-                            ฿{formatTHB(e.netPaid)}
-                          </div>
-                        </div>
-                      </div>
+                      )}
+                      {!isCollapsed &&
+                        group.items.map((e) => {
+                          const audit = auditExpenseWht(e, suppliers);
+                          const vb = resolveExpenseVatBreakdown(e);
+                          const inferredCat = inferExpenseCategoryLabel({
+                            categoryName: e.categoryName,
+                            description: e.description,
+                            vendorName: e.supplierName,
+                            projectName: e.eventName,
+                          });
+                          return (
+                            <div key={e.id} className="p-4 space-y-2.5">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 font-mono-num">
+                                    <span>{formatShortDate(e.paymentDate)}</span>
+                                    {e.isEmergencyCash && (
+                                      <span className="text-[10.5px] font-bold px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">
+                                        เงินสดฉุกเฉิน {e.emergencyVoucherNo || ''}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="font-semibold text-sm text-slate-900 thai-prose mt-0.5">
+                                    {formatThaiLineBreaks(e.eventName)}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 mt-0.5">
+                                    หมวดหมู่: {inferredCat}
+                                  </div>
+                                  <div className="text-xs text-slate-600 thai-prose">
+                                    {formatThaiLineBreaks(e.description)}
+                                  </div>
+                                </div>
+                                <div className="text-end shrink-0 font-mono-num">
+                                  <div className="text-xs text-slate-500">จ่ายสุทธิ</div>
+                                  <div className="text-base font-bold text-slate-900">
+                                    ฿{formatTHB(e.netPaid)}
+                                  </div>
+                                </div>
+                              </div>
 
-                      <div className="text-xs text-slate-600 bg-slate-50 rounded-lg p-2.5 border border-slate-100 space-y-1.5">
-                        <div className="font-medium text-slate-800 thai-prose">
-                          {formatThaiLineBreaks(e.supplierName)}
-                        </div>
-                        <div className="text-[11px] text-slate-500">
-                          {audit.entityType === 'individual' ? 'บุคคลธรรมดา' : 'นิติบุคคล'} ·{' '}
-                          {e.whtAmount > 0
-                            ? audit.formType === 'PND3'
-                              ? 'ภ.ง.ด. 3'
-                              : audit.formType === 'PND1'
-                                ? 'ภ.ง.ด. 1'
-                                : 'ภ.ง.ด. 53'
-                            : 'ไม่หัก WHT'}{' '}
-                          · Tax: {e.supplierTaxId || '-'}
-                        </div>
-                        <div className="grid grid-cols-3 gap-2 pt-1.5 border-t border-slate-200/70 font-mono-num text-[11px]">
-                          <div>
-                            <span className="text-slate-500 block">
-                              {vb.treatment === 'non_deductible' ? 'ฐานก่อน VAT' : 'ก่อนภาษี'}
-                            </span>
-                            <span className="font-semibold text-slate-900">
-                              ฿{formatTHB(vb.baseBeforeVat)}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="text-slate-500 block">
-                              {vb.treatment === 'non_deductible'
-                                ? 'VAT ต้องห้าม'
-                                : vb.treatment === 'deductible'
-                                  ? `VAT (${vb.effectiveVatRate}%)`
-                                  : 'VAT'}
-                            </span>
-                            {vb.treatment === 'non_deductible' ? (
-                              <span className="font-semibold text-amber-800">
-                                +฿{formatTHB(vb.nonDeductibleVat)}
-                              </span>
-                            ) : vb.treatment === 'deductible' ? (
-                              <span className="font-semibold text-emerald-700">
-                                ฿{formatTHB(vb.claimableVat)}
-                              </span>
-                            ) : (
-                              <span className="font-semibold text-slate-500">฿0.00</span>
-                            )}
-                          </div>
-                          <div>
-                            <span className="text-slate-500 block">WHT ({e.whtRate}%)</span>
-                            <span className="font-semibold text-amber-700">-฿{formatTHB(e.whtAmount)}</span>
-                          </div>
-                        </div>
-                        {vb.treatment === 'non_deductible' && (
-                          <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-2 py-1 font-mono-num">
-                            ลงบัญชีรวม ฿{formatTHB(e.amount)} (รวม VAT ต้องห้ามแล้ว · เคลม ภ.พ.30: ฿0.00)
-                          </div>
-                        )}
-                        {vb.treatment === 'deductible' && (
-                          <div className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2 py-1 font-mono-num">
-                            เคลมภาษีซื้อ ภ.พ.30 ได้: ฿{formatTHB(vb.claimableVat)}
-                          </div>
-                        )}
-                      </div>
+                              <div className="text-xs text-slate-600 bg-slate-50 rounded-lg p-2.5 border border-slate-100 space-y-1.5">
+                                <div className="font-medium text-slate-800 thai-prose">
+                                  {formatThaiLineBreaks(e.supplierName)}
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  {audit.entityType === 'individual' ? 'บุคคลธรรมดา' : 'นิติบุคคล'} ·{' '}
+                                  {e.whtAmount > 0
+                                    ? audit.formType === 'PND3'
+                                      ? 'ภ.ง.ด. 3'
+                                      : audit.formType === 'PND1'
+                                        ? 'ภ.ง.ด. 1'
+                                        : 'ภ.ง.ด. 53'
+                                    : 'ไม่หัก WHT'}{' '}
+                                  · Tax: {e.supplierTaxId || '-'}
+                                </div>
+                                <div className="grid grid-cols-3 gap-2 pt-1.5 border-t border-slate-200/70 font-mono-num text-[11px]">
+                                  <div>
+                                    <span className="text-slate-500 block">
+                                      {vb.treatment === 'non_deductible' ? 'ฐานก่อน VAT' : 'ก่อนภาษี'}
+                                    </span>
+                                    <span className="font-semibold text-slate-900">
+                                      ฿{formatTHB(vb.baseBeforeVat)}
+                                    </span>
+                                  </div>
+                                  <div>
+                                    <span className="text-slate-500 block">
+                                      {vb.treatment === 'non_deductible'
+                                        ? 'VAT ต้องห้าม'
+                                        : vb.treatment === 'deductible'
+                                          ? `VAT (${vb.effectiveVatRate}%)`
+                                          : 'VAT'}
+                                    </span>
+                                    {vb.treatment === 'non_deductible' ? (
+                                      <span className="font-semibold text-amber-800">
+                                        +฿{formatTHB(vb.nonDeductibleVat)}
+                                      </span>
+                                    ) : vb.treatment === 'deductible' ? (
+                                      <span className="font-semibold text-emerald-700">
+                                        ฿{formatTHB(vb.claimableVat)}
+                                      </span>
+                                    ) : (
+                                      <span className="font-semibold text-slate-500">฿0.00</span>
+                                    )}
+                                  </div>
+                                  <div>
+                                    <span className="text-slate-500 block">WHT ({e.whtRate}%)</span>
+                                    <span className="font-semibold text-amber-700">
+                                      -฿{formatTHB(e.whtAmount)}
+                                    </span>
+                                  </div>
+                                </div>
+                                {vb.treatment === 'non_deductible' && (
+                                  <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-2 py-1 font-mono-num">
+                                    ลงบัญชีรวม ฿{formatTHB(e.amount)} (รวม VAT ต้องห้ามแล้ว · เคลม ภ.พ.30: ฿0.00)
+                                  </div>
+                                )}
+                                {vb.treatment === 'deductible' && (
+                                  <div className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2 py-1 font-mono-num">
+                                    เคลมภาษีซื้อ ภ.พ.30 ได้: ฿{formatTHB(vb.claimableVat)}
+                                  </div>
+                                )}
+                              </div>
 
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {e.receiptUrl && (
-                            <button
-                              type="button"
-                              onClick={() => setPreviewReceiptUrl(e.receiptUrl!)}
-                              className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1"
-                            >
-                              <ImageIcon className="w-3.5 h-3.5" />
-                              {e.scanPageCount && e.scanPageCount > 1
-                                ? `ดูสแกน (${e.scanPageCount} หน้า)`
-                                : 'ดูรูป'}
-                            </button>
-                          )}
-                          {e.extraPhotoUrl && (
-                            <button
-                              type="button"
-                              onClick={() => setPreviewReceiptUrl(e.extraPhotoUrl!)}
-                              className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1"
-                            >
-                              <ImageIcon className="w-3.5 h-3.5" />
-                              รูปเพิ่มเติม
-                            </button>
-                          )}
-                          {e.scanFileUrl && (
-                            <a
-                              href={e.scanFileUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-xs font-semibold text-blue-700 hover:underline px-1.5"
-                            >
-                              ไฟล์สแกนต้นฉบับ
-                            </a>
-                          )}
-                          {e.isEmergencyCash && (
-                            <button
-                              type="button"
-                              onClick={() => setSelectedEmergencyVoucher(e)}
-                              className="btn btn-sm btn-outline-danger inline-flex items-center gap-1"
-                            >
-                              <Printer className="w-3.5 h-3.5" />
-                              ใบเบิกฉุกเฉิน
-                            </button>
-                          )}
-                          {e.whtAmount > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => handleOpen50Tawi(e)}
-                              className="btn btn-sm btn-outline-primary inline-flex items-center gap-1"
-                            >
-                              <FileText className="w-3.5 h-3.5" />
-                              {e.wht50TawiIssued ? e.wht50TawiNo : 'ออก 50 ทวิ'}
-                            </button>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1.5 ms-auto">
-                          <button
-                            type="button"
-                            onClick={() => openEditExpense(e)}
-                            className="btn btn-sm btn-light border text-slate-700 inline-flex items-center gap-1"
-                            aria-label="แก้ไขรายการ"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                            แก้ไข
-                          </button>
-                          <button
-                            type="button"
-                            disabled={deletingExpenseId === e.id}
-                            onClick={() => handleDeleteExpense(e)}
-                            className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
-                            aria-label={`ลบรายการ ${e.description}`}
-                          >
-                            <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                            <span>{deletingExpenseId === e.id ? 'กำลังลบ...' : 'ลบ'}</span>
-                          </button>
-                        </div>
-                      </div>
-                    </div>
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {e.receiptUrl && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewReceiptUrl(e.receiptUrl!)}
+                                      className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1"
+                                    >
+                                      <ImageIcon className="w-3.5 h-3.5" />
+                                      {e.scanPageCount && e.scanPageCount > 1
+                                        ? `ดูสแกน (${e.scanPageCount} หน้า)`
+                                        : 'ดูรูป'}
+                                    </button>
+                                  )}
+                                  {e.extraPhotoUrl && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewReceiptUrl(e.extraPhotoUrl!)}
+                                      className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1"
+                                    >
+                                      <ImageIcon className="w-3.5 h-3.5" />
+                                      รูปเพิ่มเติม
+                                    </button>
+                                  )}
+                                  {e.scanFileUrl && (
+                                    <a
+                                      href={e.scanFileUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="text-xs font-semibold text-blue-700 hover:underline px-1.5"
+                                    >
+                                      ไฟล์สแกนต้นฉบับ
+                                    </a>
+                                  )}
+                                  {e.isEmergencyCash && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedEmergencyVoucher(e)}
+                                      className="btn btn-sm btn-outline-danger inline-flex items-center gap-1"
+                                    >
+                                      <Printer className="w-3.5 h-3.5" />
+                                      ใบเบิกฉุกเฉิน
+                                    </button>
+                                  )}
+                                  {e.whtAmount > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpen50Tawi(e)}
+                                      className="btn btn-sm btn-outline-primary inline-flex items-center gap-1"
+                                    >
+                                      <FileText className="w-3.5 h-3.5" />
+                                      {e.wht50TawiIssued ? e.wht50TawiNo : 'ออก 50 ทวิ'}
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1.5 ms-auto">
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditExpense(e)}
+                                    className="btn btn-sm btn-light border text-slate-700 inline-flex items-center gap-1"
+                                    aria-label="แก้ไขรายการ"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                    แก้ไข
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={deletingExpenseId === e.id}
+                                    onClick={() => handleDeleteExpense(e)}
+                                    className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
+                                    aria-label={`ลบรายการ ${e.description}`}
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                    <span>{deletingExpenseId === e.id ? 'กำลังลบ...' : 'ลบ'}</span>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                    </React.Fragment>
                   );
                 })
               )}
@@ -1272,7 +1492,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                 <thead className="table-light">
                   <tr>
                     <th className="px-4 py-3">วันที่จ่าย</th>
-                    <th className="px-4 py-3">โปรเจกต์ / รายละเอียด</th>
+                    <th className="px-4 py-3">โปรเจกต์ / หมวดหมู่ / รายละเอียด</th>
                     <th className="px-4 py-3">ผู้รับเงิน / แบบ ภ.ง.ด.</th>
                     <th className="px-4 py-3 text-end">ยอดลงบัญชี / ฐานภาษี</th>
                     <th className="px-4 py-3 text-end">VAT / WHT</th>
@@ -1285,158 +1505,212 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                   {filteredExpenses.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="text-center py-10 text-slate-500">
-                        ยังไม่มีรายการรายจ่ายโครงการ
+                        <div className="space-y-2.5">
+                          <div>
+                            {expenses.length === 0
+                              ? 'ยังไม่มีรายการรายจ่ายโครงการ'
+                              : 'ไม่พบรายการรายจ่ายตามเงื่อนไขที่กรอง'}
+                          </div>
+                          {expensesHasActiveFilters && (
+                            <button
+                              type="button"
+                              onClick={resetExpensesFilters}
+                              className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              ล้างตัวกรอง
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ) : (
-                    filteredExpenses.map((e) => {
-                      const audit = auditExpenseWht(e, suppliers);
-                      const vb = resolveExpenseVatBreakdown(e);
+                    groupedExpenses.map((group) => {
+                      const isCollapsed = groupBy !== 'none' && Boolean(collapsedGroups[group.key]);
                       return (
-                        <tr key={e.id}>
-                          <td className="px-4 py-3 font-mono-num text-xs text-slate-600">
-                            {formatShortDate(e.paymentDate)}
-                          </td>
-                          <td className="px-4 py-3 wrap-cell">
-                            <div className="font-semibold text-slate-900 thai-prose flex flex-wrap items-center gap-1.5">
-                              <span>{formatThaiLineBreaks(e.eventName)}</span>
-                              {e.isEmergencyCash && (
-                                <span className="text-[10.5px] font-bold px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">
-                                  เงินสดฉุกเฉิน {e.emergencyVoucherNo || ''}
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-xs text-slate-500 thai-prose">
-                              {formatThaiLineBreaks(e.description)}
-                            </div>
-                          </td>
-                          <td className="px-4 py-3 wrap-cell">
-                            <div className="text-slate-800 font-medium thai-prose">
-                              {formatThaiLineBreaks(e.supplierName)}
-                            </div>
-                            <div className="text-xs text-slate-500">
-                              {audit.entityType === 'individual' ? 'บุคคลธรรมดา' : 'นิติบุคคล'} ·{' '}
-                              {e.whtAmount > 0
-                                ? audit.formType === 'PND3'
-                                  ? 'ภ.ง.ด. 3'
-                                  : audit.formType === 'PND1'
-                                    ? 'ภ.ง.ด. 1'
-                                    : 'ภ.ง.ด. 53'
-                                : 'ไม่หัก WHT'}{' '}
-                              · Tax: {e.supplierTaxId || '-'}
-                            </div>
-                          </td>
-                          <td className="px-4 py-3 text-end font-mono-num">
-                            <div className="font-semibold text-slate-900">฿{formatTHB(e.amount)}</div>
-                            {vb.treatment === 'non_deductible' && (
-                              <div className="text-[11px] text-slate-500">
-                                ก่อน VAT ฿{formatTHB(vb.baseBeforeVat)}
-                              </div>
-                            )}
-                          </td>
-                          <td className="px-4 py-3 text-end font-mono-num text-xs">
-                            {vb.treatment === 'deductible' ? (
-                              <div className="text-emerald-700 font-semibold">
-                                VAT เคลม: ฿{formatTHB(vb.claimableVat)}
-                              </div>
-                            ) : vb.treatment === 'non_deductible' ? (
-                              <div className="text-amber-800">
-                                VAT ต้องห้าม: ฿{formatTHB(vb.nonDeductibleVat)}
-                                <div className="text-[10.5px] text-slate-500">(เคลม ภ.พ.30: ฿0.00)</div>
-                              </div>
-                            ) : (
-                              <div className="text-slate-500">VAT: ฿0.00</div>
-                            )}
-                            <div className="text-amber-700">
-                              WHT ({e.whtRate}%): -฿{formatTHB(e.whtAmount)}
-                            </div>
-                          </td>
-                          <td className="px-4 py-3 text-end font-mono-num font-bold text-slate-900">
-                            ฿{formatTHB(e.netPaid)}
-                          </td>
-                          <td className="px-4 py-3 text-center">
-                            {e.receiptUrl || e.extraPhotoUrl || e.scanFileUrl ? (
-                              <div className="inline-flex flex-col items-center gap-1">
-                                {e.receiptUrl && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setPreviewReceiptUrl(e.receiptUrl!)}
-                                    className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1 whitespace-nowrap"
-                                  >
-                                    <ImageIcon className="w-3.5 h-3.5" />
-                                    {e.scanPageCount && e.scanPageCount > 1
-                                      ? `ดูสแกน (${e.scanPageCount} หน้า)`
-                                      : 'ดูรูป'}
-                                  </button>
-                                )}
-                                {e.extraPhotoUrl && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setPreviewReceiptUrl(e.extraPhotoUrl!)}
-                                    className="btn btn-sm btn-link text-decoration-none p-0 text-[11px]"
-                                  >
-                                    + รูปเพิ่มเติม
-                                  </button>
-                                )}
-                                {e.scanFileUrl && (
-                                  <a
-                                    href={e.scanFileUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="text-[11px] font-semibold text-blue-700 hover:underline"
-                                  >
-                                    ไฟล์สแกนต้นฉบับ
-                                  </a>
-                                )}
-                              </div>
-                            ) : (
-                              <span className="text-xs text-slate-400">ไม่มีรูป</span>
-                            )}
-                          </td>
-                          <td className="px-4 py-3 text-end">
-                            <div className="inline-flex items-center gap-1.5">
-                              {e.isEmergencyCash && (
-                                <button
-                                  type="button"
-                                  onClick={() => setSelectedEmergencyVoucher(e)}
-                                  className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap"
-                                >
-                                  <Printer className="w-3.5 h-3.5" />
-                                  ใบเบิกฉุกเฉิน
-                                </button>
-                              )}
-                              {e.whtAmount > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleOpen50Tawi(e)}
-                                  className="btn btn-sm btn-outline-primary inline-flex items-center gap-1 whitespace-nowrap"
-                                >
-                                  <FileText className="w-3.5 h-3.5" />
-                                  {e.wht50TawiIssued ? e.wht50TawiNo : 'ออก 50 ทวิ'}
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => openEditExpense(e)}
-                                className="btn btn-sm btn-light border text-slate-700"
-                                title="แก้ไขรายจ่าย / ปรับยอด VAT"
-                              >
-                                <Edit3 className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={deletingExpenseId === e.id}
-                                onClick={() => handleDeleteExpense(e)}
-                                className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
-                                title="ลบรายการรายจ่ายนี้"
-                                aria-label={`ลบรายการ ${e.description}`}
-                              >
-                                <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                                <span>{deletingExpenseId === e.id ? 'กำลังลบ...' : 'ลบ'}</span>
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
+                        <React.Fragment key={group.key}>
+                          {groupBy !== 'none' && (
+                            <tr className="bg-slate-100/90 border-y border-slate-200">
+                              <td colSpan={8} className="px-4 py-2.5">
+                                <LedgerGroupHeaderContent
+                                  groupBy={groupBy}
+                                  title={group.title}
+                                  itemCount={group.items.length}
+                                  totalNet={group.totalNet}
+                                  collapsed={isCollapsed}
+                                  onToggle={() =>
+                                    setCollapsedGroups((prev) => ({
+                                      ...prev,
+                                      [group.key]: !prev[group.key],
+                                    }))
+                                  }
+                                />
+                              </td>
+                            </tr>
+                          )}
+                          {!isCollapsed &&
+                            group.items.map((e) => {
+                              const audit = auditExpenseWht(e, suppliers);
+                              const vb = resolveExpenseVatBreakdown(e);
+                              const inferredCat = inferExpenseCategoryLabel({
+                                categoryName: e.categoryName,
+                                description: e.description,
+                                vendorName: e.supplierName,
+                                projectName: e.eventName,
+                              });
+                              return (
+                                <tr key={e.id}>
+                                  <td className="px-4 py-3 font-mono-num text-xs text-slate-600">
+                                    {formatShortDate(e.paymentDate)}
+                                  </td>
+                                  <td className="px-4 py-3 wrap-cell">
+                                    <div className="font-semibold text-slate-900 thai-prose flex flex-wrap items-center gap-1.5">
+                                      <span>{formatThaiLineBreaks(e.eventName)}</span>
+                                      {e.isEmergencyCash && (
+                                        <span className="text-[10.5px] font-bold px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">
+                                          เงินสดฉุกเฉิน {e.emergencyVoucherNo || ''}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[11px] text-slate-500">{inferredCat}</div>
+                                    <div className="text-xs text-slate-600 thai-prose">
+                                      {formatThaiLineBreaks(e.description)}
+                                    </div>
+                                  </td>
+                                  <td className="px-4 py-3 wrap-cell">
+                                    <div className="text-slate-800 font-medium thai-prose">
+                                      {formatThaiLineBreaks(e.supplierName)}
+                                    </div>
+                                    <div className="text-xs text-slate-500">
+                                      {audit.entityType === 'individual' ? 'บุคคลธรรมดา' : 'นิติบุคคล'} ·{' '}
+                                      {e.whtAmount > 0
+                                        ? audit.formType === 'PND3'
+                                          ? 'ภ.ง.ด. 3'
+                                          : audit.formType === 'PND1'
+                                            ? 'ภ.ง.ด. 1'
+                                            : 'ภ.ง.ด. 53'
+                                        : 'ไม่หัก WHT'}{' '}
+                                      · Tax: {e.supplierTaxId || '-'}
+                                    </div>
+                                  </td>
+                                  <td className="px-4 py-3 text-end font-mono-num">
+                                    <div className="font-semibold text-slate-900">
+                                      ฿{formatTHB(e.amount)}
+                                    </div>
+                                    {vb.treatment === 'non_deductible' && (
+                                      <div className="text-[11px] text-slate-500">
+                                        ก่อน VAT ฿{formatTHB(vb.baseBeforeVat)}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="px-4 py-3 text-end font-mono-num text-xs">
+                                    {vb.treatment === 'deductible' ? (
+                                      <div className="text-emerald-700 font-semibold">
+                                        VAT เคลม: ฿{formatTHB(vb.claimableVat)}
+                                      </div>
+                                    ) : vb.treatment === 'non_deductible' ? (
+                                      <div className="text-amber-800">
+                                        VAT ต้องห้าม: ฿{formatTHB(vb.nonDeductibleVat)}
+                                        <div className="text-[10.5px] text-slate-500">
+                                          (เคลม ภ.พ.30: ฿0.00)
+                                        </div>
+                                      </div>
+                                    ) : (
+                                      <div className="text-slate-500">VAT: ฿0.00</div>
+                                    )}
+                                    <div className="text-amber-700">
+                                      WHT ({e.whtRate}%): -฿{formatTHB(e.whtAmount)}
+                                    </div>
+                                  </td>
+                                  <td className="px-4 py-3 text-end font-mono-num font-bold text-slate-900">
+                                    ฿{formatTHB(e.netPaid)}
+                                  </td>
+                                  <td className="px-4 py-3 text-center">
+                                    {e.receiptUrl || e.extraPhotoUrl || e.scanFileUrl ? (
+                                      <div className="inline-flex flex-col items-center gap-1">
+                                        {e.receiptUrl && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setPreviewReceiptUrl(e.receiptUrl!)}
+                                            className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1 whitespace-nowrap"
+                                          >
+                                            <ImageIcon className="w-3.5 h-3.5" />
+                                            {e.scanPageCount && e.scanPageCount > 1
+                                              ? `ดูสแกน (${e.scanPageCount} หน้า)`
+                                              : 'ดูรูป'}
+                                          </button>
+                                        )}
+                                        {e.extraPhotoUrl && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setPreviewReceiptUrl(e.extraPhotoUrl!)}
+                                            className="btn btn-sm btn-link text-decoration-none p-0 text-[11px]"
+                                          >
+                                            + รูปเพิ่มเติม
+                                          </button>
+                                        )}
+                                        {e.scanFileUrl && (
+                                          <a
+                                            href={e.scanFileUrl}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="text-[11px] font-semibold text-blue-700 hover:underline"
+                                          >
+                                            ไฟล์สแกนต้นฉบับ
+                                          </a>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <span className="text-xs text-slate-400">ไม่มีรูป</span>
+                                    )}
+                                  </td>
+                                  <td className="px-4 py-3 text-end">
+                                    <div className="inline-flex items-center gap-1.5">
+                                      {e.isEmergencyCash && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setSelectedEmergencyVoucher(e)}
+                                          className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap"
+                                        >
+                                          <Printer className="w-3.5 h-3.5" />
+                                          ใบเบิกฉุกเฉิน
+                                        </button>
+                                      )}
+                                      {e.whtAmount > 0 && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleOpen50Tawi(e)}
+                                          className="btn btn-sm btn-outline-primary inline-flex items-center gap-1 whitespace-nowrap"
+                                        >
+                                          <FileText className="w-3.5 h-3.5" />
+                                          {e.wht50TawiIssued ? e.wht50TawiNo : 'ออก 50 ทวิ'}
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => openEditExpense(e)}
+                                        className="btn btn-sm btn-light border text-slate-700"
+                                        title="แก้ไขรายจ่าย / ปรับยอด VAT"
+                                      >
+                                        <Edit3 className="w-3.5 h-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={deletingExpenseId === e.id}
+                                        onClick={() => handleDeleteExpense(e)}
+                                        className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
+                                        title="ลบรายการรายจ่ายนี้"
+                                        aria-label={`ลบรายการ ${e.description}`}
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                        <span>{deletingExpenseId === e.id ? 'กำลังลบ...' : 'ลบ'}</span>
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                        </React.Fragment>
                       );
                     })
                   )}

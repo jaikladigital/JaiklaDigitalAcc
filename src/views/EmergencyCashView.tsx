@@ -25,8 +25,8 @@ import {
   Phone,
   Plus,
   Printer,
+  RotateCcw,
   ScanLine,
-  Search,
   Sparkles,
   Trash2,
   Upload,
@@ -127,6 +127,22 @@ import {
   FieldErrorText,
   scrollToFirstFieldError,
 } from '../components/FieldValidationMessage';
+import {
+  DEFAULT_EMERGENCY_GROUP_OPTIONS,
+  DEFAULT_URGENT_GROUP_OPTIONS,
+  LedgerFilterGroupBar,
+  LedgerGroupHeaderContent,
+} from '../components/LedgerFilterGroupBar';
+import {
+  LedgerDateFilter,
+  LedgerGroupByOption,
+  LedgerSortOption,
+  exportFilteredExpensesExcel,
+  extractAvailableDateChoices,
+  groupLedgerItems,
+  inferExpenseCategoryLabel,
+  matchesDateFilter,
+} from '../utils/expenseGrouping';
 
 interface EmergencyCashViewProps {
   expenses: Expense[];
@@ -192,6 +208,32 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
   const [search, setSearch] = useState('');
   const [filterStatus, setFilterStatus] = useState<'all' | EmergencyCashStatus>('all');
   const [filterPayerType, setFilterPayerType] = useState<'all' | EmergencyPayerType>('all');
+  const [filterPayerKey, setFilterPayerKey] = useState<string>('all');
+  const [filterCategory, setFilterCategory] = useState<string>('all');
+  const [dateFilter, setDateFilter] = useState<LedgerDateFilter>({
+    year: 'all',
+    month: 'all',
+    exactDate: '',
+  });
+  const [sortBy, setSortBy] = useState<LedgerSortOption>('date_desc');
+  const [groupBy, setGroupBy] = useState<LedgerGroupByOption>('none');
+  const [collapsedExpenseGroups, setCollapsedExpenseGroups] = useState<Record<string, boolean>>({});
+
+  // Urgent Requests inbox search, filters, sorting, and grouping
+  const [urgentSearch, setUrgentSearch] = useState('');
+  const [urgentFilterStatus, setUrgentFilterStatus] = useState<
+    'all' | 'pending_review' | 'imported' | 'approved' | 'rejected'
+  >('all');
+  const [urgentFilterRequester, setUrgentFilterRequester] = useState<string>('all');
+  const [urgentFilterCategory, setUrgentFilterCategory] = useState<string>('all');
+  const [urgentDateFilter, setUrgentDateFilter] = useState<LedgerDateFilter>({
+    year: 'all',
+    month: 'all',
+    exactDate: '',
+  });
+  const [urgentSortBy, setUrgentSortBy] = useState<LedgerSortOption>('date_desc');
+  const [urgentGroupBy, setUrgentGroupBy] = useState<LedgerGroupByOption>('none');
+  const [collapsedUrgentGroups, setCollapsedUrgentGroups] = useState<Record<string, boolean>>({});
 
   const [showModal, setShowModal] = useState(false);
   const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
@@ -266,22 +308,310 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
     [expenses]
   );
 
+  const urgentDateChoices = useMemo(
+    () => extractAvailableDateChoices(urgentRequests.map((r) => r.paymentDate)),
+    [urgentRequests]
+  );
+
+  const urgentRequesterOptions = useMemo(() => {
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const r of urgentRequests) {
+      const name = (r.payerName || '').trim() || 'ไม่ระบุผู้ส่ง';
+      const role = r.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน';
+      const key = `${name.toLowerCase()}|${r.payerType}`;
+      const prev = counts.get(key);
+      counts.set(key, { label: `${name} (${role})`, count: (prev?.count || 0) + 1 });
+    }
+    return [
+      { value: 'all', label: `ผู้ส่งเรื่องทั้งหมด (${urgentRequests.length})` },
+      ...Array.from(counts.entries())
+        .sort((a, b) => b[1].count - a[1].count || a[1].label.localeCompare(b[1].label, 'th'))
+        .map(([value, info]) => ({ value, label: `${info.label} · ${info.count}` })),
+    ];
+  }, [urgentRequests]);
+
+  const urgentCategoryOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of urgentRequests) {
+      const cat = inferExpenseCategoryLabel({
+        description: r.description,
+        vendorName: r.vendorName,
+        projectName: r.projectName,
+      });
+      counts.set(cat, (counts.get(cat) || 0) + 1);
+    }
+    return [
+      { value: 'all', label: 'ทุกประเภทค่าใช้จ่าย' },
+      ...Array.from(counts.entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'th'))
+        .map(([cat, count]) => ({ value: cat, label: `${cat} (${count})` })),
+    ];
+  }, [urgentRequests]);
+
+  const filteredUrgentRequests = useMemo(() => {
+    const q = urgentSearch.trim().toLowerCase();
+    return urgentRequests.filter((r) => {
+      const effStatus = getEffectiveUrgentRequestStatus(r, expenses);
+      if (urgentFilterStatus !== 'all' && effStatus !== urgentFilterStatus) return false;
+      if (urgentFilterRequester !== 'all') {
+        const reqKey = `${((r.payerName || '').trim() || 'ไม่ระบุผู้ส่ง').toLowerCase()}|${r.payerType}`;
+        if (reqKey !== urgentFilterRequester) return false;
+      }
+      if (urgentFilterCategory !== 'all') {
+        const cat = inferExpenseCategoryLabel({
+          description: r.description,
+          vendorName: r.vendorName,
+          projectName: r.projectName,
+        });
+        if (cat !== urgentFilterCategory) return false;
+      }
+      if (!matchesDateFilter(r.paymentDate, urgentDateFilter)) return false;
+      if (!q) return true;
+      return (
+        (r.voucherNo || '').toLowerCase().includes(q) ||
+        (r.payerName || '').toLowerCase().includes(q) ||
+        (r.vendorName || '').toLowerCase().includes(q) ||
+        (r.projectName || '').toLowerCase().includes(q) ||
+        (r.description || '').toLowerCase().includes(q) ||
+        (r.submitterPhone || '').toLowerCase().includes(q) ||
+        (r.submitterLineId || '').toLowerCase().includes(q)
+      );
+    });
+  }, [
+    urgentRequests,
+    expenses,
+    urgentSearch,
+    urgentFilterStatus,
+    urgentFilterRequester,
+    urgentFilterCategory,
+    urgentDateFilter,
+  ]);
+
+  const urgentAccessors = useMemo(
+    () => ({
+      getDate: (r: UrgentExpenseRequest) => r.paymentDate,
+      getTimestampMs: (r: UrgentExpenseRequest) =>
+        r.createdAt?.toMillis ? r.createdAt.toMillis() : 0,
+      getNetAmount: (r: UrgentExpenseRequest) => r.netPaid || 0,
+      getBaseAmount: (r: UrgentExpenseRequest) => r.amount || 0,
+      getCategory: (r: UrgentExpenseRequest) =>
+        inferExpenseCategoryLabel({
+          description: r.description,
+          vendorName: r.vendorName,
+          projectName: r.projectName,
+        }),
+      getRequesterKey: (r: UrgentExpenseRequest) =>
+        `${((r.payerName || '').trim() || 'ไม่ระบุผู้ส่ง').toLowerCase()}|${r.payerType}`,
+      getRequesterLabel: (r: UrgentExpenseRequest) =>
+        `${(r.payerName || '').trim() || 'ไม่ระบุผู้ส่ง'} (${r.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน'})`,
+      getVendor: (r: UrgentExpenseRequest) =>
+        (r.vendorName || '').trim() || (r.payerName || '').trim() || 'ไม่ระบุร้านค้า',
+      getProject: (r: UrgentExpenseRequest) => r.projectName || 'ทั่วไป',
+      isPending: (r: UrgentExpenseRequest) =>
+        getEffectiveUrgentRequestStatus(r, expenses) === 'pending_review',
+    }),
+    [expenses]
+  );
+
+  const groupedUrgentRequests = useMemo(
+    () => groupLedgerItems(filteredUrgentRequests, urgentGroupBy, urgentSortBy, urgentAccessors),
+    [filteredUrgentRequests, urgentGroupBy, urgentSortBy, urgentAccessors]
+  );
+
+  const urgentFilteredNetTotal = useMemo(
+    () => filteredUrgentRequests.reduce((sum, r) => sum + (r.netPaid || 0), 0),
+    [filteredUrgentRequests]
+  );
+
+  const urgentFilteredPending = useMemo(() => {
+    let count = 0;
+    let amount = 0;
+    for (const r of filteredUrgentRequests) {
+      if (getEffectiveUrgentRequestStatus(r, expenses) === 'pending_review') {
+        count += 1;
+        amount += r.netPaid || 0;
+      }
+    }
+    return { count, amount };
+  }, [filteredUrgentRequests, expenses]);
+
+  const urgentHasActiveFilters =
+    Boolean(urgentSearch.trim()) ||
+    urgentFilterStatus !== 'all' ||
+    urgentFilterRequester !== 'all' ||
+    urgentFilterCategory !== 'all' ||
+    urgentDateFilter.year !== 'all' ||
+    urgentDateFilter.month !== 'all' ||
+    Boolean(urgentDateFilter.exactDate) ||
+    urgentGroupBy !== 'none' ||
+    urgentSortBy !== 'date_desc';
+
+  const resetUrgentFilters = () => {
+    setUrgentSearch('');
+    setUrgentFilterStatus('all');
+    setUrgentFilterRequester('all');
+    setUrgentFilterCategory('all');
+    setUrgentDateFilter({ year: 'all', month: 'all', exactDate: '' });
+    setUrgentSortBy('date_desc');
+    setUrgentGroupBy('none');
+    setCollapsedUrgentGroups({});
+  };
+
+  const expenseDateChoices = useMemo(
+    () => extractAvailableDateChoices(emergencyExpenses.map((e) => e.paymentDate)),
+    [emergencyExpenses]
+  );
+
+  const expensePayerOptions = useMemo(() => {
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const e of emergencyExpenses) {
+      const name = (e.payerName || e.supplierName || '').trim() || 'ไม่ระบุผู้สำรองจ่าย';
+      const role = e.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน';
+      const key = `${name.toLowerCase()}|${e.payerType || 'employee'}`;
+      const prev = counts.get(key);
+      counts.set(key, { label: `${name} (${role})`, count: (prev?.count || 0) + 1 });
+    }
+    return [
+      { value: 'all', label: `ผู้สำรองจ่ายรายคน (ทั้งหมด ${emergencyExpenses.length})` },
+      ...Array.from(counts.entries())
+        .sort((a, b) => b[1].count - a[1].count || a[1].label.localeCompare(b[1].label, 'th'))
+        .map(([value, info]) => ({ value, label: `${info.label} · ${info.count}` })),
+    ];
+  }, [emergencyExpenses]);
+
+  const expenseCategoryOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const e of emergencyExpenses) {
+      const cat = inferExpenseCategoryLabel({
+        categoryName: e.categoryName,
+        description: e.description,
+        vendorName: e.supplierName,
+        projectName: e.eventName,
+      });
+      counts.set(cat, (counts.get(cat) || 0) + 1);
+    }
+    return [
+      { value: 'all', label: 'ทุกประเภทค่าใช้จ่าย' },
+      ...Array.from(counts.entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'th'))
+        .map(([cat, count]) => ({ value: cat, label: `${cat} (${count})` })),
+    ];
+  }, [emergencyExpenses]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return emergencyExpenses.filter((e) => {
       const st = e.emergencyStatus || 'pending_reimburse';
       if (filterStatus !== 'all' && st !== filterStatus) return false;
       if (filterPayerType !== 'all' && (e.payerType || 'employee') !== filterPayerType) return false;
+      if (filterPayerKey !== 'all') {
+        const key = `${((e.payerName || e.supplierName || '').trim() || 'ไม่ระบุผู้สำรองจ่าย').toLowerCase()}|${e.payerType || 'employee'}`;
+        if (key !== filterPayerKey) return false;
+      }
+      if (filterCategory !== 'all') {
+        const cat = inferExpenseCategoryLabel({
+          categoryName: e.categoryName,
+          description: e.description,
+          vendorName: e.supplierName,
+          projectName: e.eventName,
+        });
+        if (cat !== filterCategory) return false;
+      }
+      if (!matchesDateFilter(e.paymentDate, dateFilter)) return false;
       if (!q) return true;
       return (
         (e.emergencyVoucherNo || '').toLowerCase().includes(q) ||
         (e.payerName || '').toLowerCase().includes(q) ||
         e.supplierName.toLowerCase().includes(q) ||
         e.eventName.toLowerCase().includes(q) ||
-        e.description.toLowerCase().includes(q)
+        e.description.toLowerCase().includes(q) ||
+        (e.categoryName || '').toLowerCase().includes(q)
       );
     });
-  }, [emergencyExpenses, search, filterStatus, filterPayerType]);
+  }, [
+    emergencyExpenses,
+    search,
+    filterStatus,
+    filterPayerType,
+    filterPayerKey,
+    filterCategory,
+    dateFilter,
+  ]);
+
+  const expenseAccessors = useMemo(
+    () => ({
+      getDate: (e: Expense) => e.paymentDate,
+      getTimestampMs: (e: Expense) => (e.createdAt?.toMillis ? e.createdAt.toMillis() : 0),
+      getNetAmount: (e: Expense) => e.netPaid || 0,
+      getBaseAmount: (e: Expense) => e.amount || 0,
+      getCategory: (e: Expense) =>
+        inferExpenseCategoryLabel({
+          categoryName: e.categoryName,
+          description: e.description,
+          vendorName: e.supplierName,
+          projectName: e.eventName,
+        }),
+      getRequesterKey: (e: Expense) =>
+        `${((e.payerName || e.supplierName || '').trim() || 'ไม่ระบุผู้สำรองจ่าย').toLowerCase()}|${e.payerType || 'employee'}`,
+      getRequesterLabel: (e: Expense) =>
+        `${(e.payerName || e.supplierName || '').trim() || 'ไม่ระบุผู้สำรองจ่าย'} (${e.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน'})`,
+      getVendor: (e: Expense) => (e.supplierName || '').trim() || 'ไม่ระบุร้านค้า',
+      getProject: (e: Expense) => e.eventName || 'ทั่วไป',
+      isPending: (e: Expense) => (e.emergencyStatus || 'pending_reimburse') !== 'reimbursed',
+    }),
+    []
+  );
+
+  const groupedEmergencyExpenses = useMemo(
+    () => groupLedgerItems(filtered, groupBy, sortBy, expenseAccessors),
+    [filtered, groupBy, sortBy, expenseAccessors]
+  );
+
+  const sortedFlatExpenses = useMemo(
+    () => groupedEmergencyExpenses.flatMap((g) => g.items),
+    [groupedEmergencyExpenses]
+  );
+
+  const filteredNetTotal = useMemo(
+    () => filtered.reduce((sum, e) => sum + (e.netPaid || 0), 0),
+    [filtered]
+  );
+
+  const filteredPendingReimburse = useMemo(() => {
+    let count = 0;
+    let amount = 0;
+    for (const e of filtered) {
+      if ((e.emergencyStatus || 'pending_reimburse') !== 'reimbursed') {
+        count += 1;
+        amount += e.netPaid || 0;
+      }
+    }
+    return { count, amount };
+  }, [filtered]);
+
+  const expenseHasActiveFilters =
+    Boolean(search.trim()) ||
+    filterStatus !== 'all' ||
+    filterPayerType !== 'all' ||
+    filterPayerKey !== 'all' ||
+    filterCategory !== 'all' ||
+    dateFilter.year !== 'all' ||
+    dateFilter.month !== 'all' ||
+    Boolean(dateFilter.exactDate) ||
+    groupBy !== 'none' ||
+    sortBy !== 'date_desc';
+
+  const resetExpenseFilters = () => {
+    setSearch('');
+    setFilterStatus('all');
+    setFilterPayerType('all');
+    setFilterPayerKey('all');
+    setFilterCategory('all');
+    setDateFilter({ year: 'all', month: 'all', exactDate: '' });
+    setSortBy('date_desc');
+    setGroupBy('none');
+    setCollapsedExpenseGroups({});
+  };
 
   const stats = useMemo(() => {
     return emergencyExpenses.reduce(
@@ -1226,14 +1556,14 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
 
       {/* Public No-Login Urgent Submissions Inbox (Admin only) */}
       {urgentRequests.length > 0 && (
-        <div className="figma-card p-4 sm:p-5 space-y-3 border border-amber-300 bg-amber-50/30">
+        <div className="figma-card p-4 sm:p-5 space-y-3.5 border border-amber-300 bg-amber-50/30">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
               <h2 className="text-sm sm:text-base font-bold text-slate-900 m-0 thai-heading">
                 คำขอเบิกด่วนจากภายนอก (ส่งโดยไม่ต้องเข้าสู่ระบบ)
               </h2>
               <p className="text-xs text-slate-600 mt-0.5 mb-0 thai-prose">
-                ตรวจสอบข้อมูลติดต่อกลับ (LINE ID / อีเมล / เบอร์โทร) และอนุมัตินำเข้าบัญชีรายจ่ายของโปรเจกต์หรือค่าใช้จ่ายทั่วไปของบริษัท
+                ตรวจสอบข้อมูลติดต่อกลับ (LINE ID / อีเมล / เบอร์โทร) จัดกลุ่มตามวัน เดือน ปี หมวดหมู่ หรือผู้ส่งเรื่องเพื่อตรวจสอบและนำเข้าบัญชี
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1262,167 +1592,310 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
             </div>
           </div>
 
+          <LedgerFilterGroupBar
+            compact
+            search={urgentSearch}
+            onSearchChange={setUrgentSearch}
+            searchPlaceholder="ค้นหาเลขที่ URG, ชื่อผู้ส่ง, ร้านค้า, รายละเอียด, เบอร์/LINE..."
+            dateFilter={urgentDateFilter}
+            onDateFilterChange={setUrgentDateFilter}
+            availableYears={urgentDateChoices.years}
+            availableMonths={urgentDateChoices.months}
+            sortBy={urgentSortBy}
+            onSortByChange={setUrgentSortBy}
+            groupBy={urgentGroupBy}
+            onGroupByChange={(g) => {
+              setUrgentGroupBy(g);
+              setCollapsedUrgentGroups({});
+            }}
+            groupOptions={DEFAULT_URGENT_GROUP_OPTIONS}
+            extraFilters={[
+              {
+                id: 'urgent-status',
+                label: 'สถานะคำขอเบิกด่วน',
+                value: urgentFilterStatus,
+                onChange: (val) =>
+                  setUrgentFilterStatus(
+                    val as 'all' | 'pending_review' | 'imported' | 'approved' | 'rejected'
+                  ),
+                minWidthClass: 'lg:min-w-[165px]',
+                options: [
+                  { value: 'all', label: `ทุกสถานะ (${urgentRequests.length})` },
+                  { value: 'pending_review', label: 'รอตรวจสอบ / นำเข้าบัญชี' },
+                  { value: 'imported', label: 'นำเข้าบัญชีแล้ว' },
+                  { value: 'approved', label: 'อนุมัติแล้ว' },
+                  { value: 'rejected', label: 'ปฏิเสธแล้ว' },
+                ],
+              },
+              {
+                id: 'urgent-requester',
+                label: 'ผู้ส่งเรื่อง',
+                value: urgentFilterRequester,
+                onChange: setUrgentFilterRequester,
+                minWidthClass: 'lg:min-w-[195px]',
+                options: urgentRequesterOptions,
+              },
+              {
+                id: 'urgent-category',
+                label: 'ประเภทค่าใช้จ่าย',
+                value: urgentFilterCategory,
+                onChange: setUrgentFilterCategory,
+                minWidthClass: 'lg:min-w-[195px]',
+                options: urgentCategoryOptions,
+              },
+            ]}
+            totalRawCount={urgentRequests.length}
+            filteredCount={filteredUrgentRequests.length}
+            filteredNetTotal={urgentFilteredNetTotal}
+            pendingCount={urgentFilteredPending.count}
+            pendingAmount={urgentFilteredPending.amount}
+            groupCount={groupedUrgentRequests.length}
+            allCollapsed={
+              urgentGroupBy !== 'none' &&
+              groupedUrgentRequests.length > 0 &&
+              groupedUrgentRequests.every((g) => Boolean(collapsedUrgentGroups[g.key]))
+            }
+            onToggleCollapseAll={() => {
+              const allCurCollapsed = groupedUrgentRequests.every((g) =>
+                Boolean(collapsedUrgentGroups[g.key])
+              );
+              const next: Record<string, boolean> = {};
+              if (!allCurCollapsed) {
+                for (const g of groupedUrgentRequests) next[g.key] = true;
+              }
+              setCollapsedUrgentGroups(next);
+            }}
+            hasActiveFilters={urgentHasActiveFilters}
+            onResetFilters={resetUrgentFilters}
+          />
+
           {/* Mobile Urgent Request Cards */}
           <div className="md:hidden space-y-3">
-            {urgentRequests.map((req) => {
-              const effectiveStatus = getEffectiveUrgentRequestStatus(req, expenses);
-              const matchedExpense = findMatchedExpenseForUrgentRequest(req, expenses);
-              const isBrokenLink =
-                expenses.length > 0 && hasBrokenExpenseLink(req, expenses);
-              return (
-              <div key={req.id} className="bg-white border border-amber-200 rounded-xl p-3.5 space-y-2.5 text-xs">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="font-mono-num font-bold text-rose-700">{req.voucherNo}</div>
-                    <div className="text-slate-500 font-mono-num">{formatShortDate(req.paymentDate)}</div>
-                  </div>
-                  <div className="text-end font-mono-num">
-                    <div className="text-slate-500">ยอดสุทธิ</div>
-                    <div className="text-base font-bold text-slate-900">฿{formatTHB(req.netPaid)}</div>
-                  </div>
-                </div>
-
-                <div>
-                  <div className="font-semibold text-sm text-slate-900">
-                    {req.payerName}{' '}
-                    <span className="text-xs font-normal text-slate-500">
-                      ({req.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน'})
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1">
-                    {req.submitterLineId && (
-                      <span className="text-emerald-800 font-mono-num font-semibold inline-flex items-center gap-1">
-                        <MessageCircle className="w-3 h-3" />
-                        {req.submitterLineId}
-                      </span>
-                    )}
-                    {req.submitterPhone && (
-                      <a
-                        href={`tel:${req.submitterPhone}`}
-                        className="text-blue-700 font-mono-num inline-flex items-center gap-1 hover:underline"
-                      >
-                        <Phone className="w-3 h-3" />
-                        {req.submitterPhone}
-                      </a>
-                    )}
-                    {req.submitterEmail && (
-                      <a
-                        href={`mailto:${req.submitterEmail}`}
-                        className="text-slate-600 inline-flex items-center gap-1 hover:underline break-all"
-                      >
-                        <Mail className="w-3 h-3 shrink-0" />
-                        {req.submitterEmail}
-                      </a>
-                    )}
-                  </div>
-                </div>
-
-                <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-100 space-y-0.5">
-                  <div className="font-semibold text-slate-800 thai-prose">{req.projectName}</div>
-                  {req.vendorName && (
-                    <div className="text-[11px] text-slate-700 thai-prose">
-                      ร้านค้า/ปลายทาง: <span className="font-medium">{req.vendorName}</span>
-                      {req.vendorTaxId ? ` (${req.vendorTaxId})` : ''}
-                    </div>
-                  )}
-                  <div className="text-slate-600 thai-prose">{req.description}</div>
-                  {req.urgencyReason && (
-                    <div className="text-[11px] text-rose-700 thai-prose">เร่งด่วน: {req.urgencyReason}</div>
-                  )}
-                  {req.reviewNotes && (
-                    <div className="text-[11px] text-blue-800 bg-blue-50 border border-blue-200 rounded px-2 py-0.5 mt-1 thai-prose">
-                      แก้ไขโดยบัญชี: {req.reviewNotes}
-                    </div>
-                  )}
-                  {isBrokenLink && (
-                    <div className="text-[11px] text-rose-800 bg-rose-50 border border-rose-200 rounded px-2 py-0.5 mt-1 thai-prose font-semibold">
-                      สถานะเดิมค้างว่านำเข้าแล้ว แต่ไม่พบข้อมูลในบัญชีรายจ่าย (แนะนำนำเข้าใหม่)
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                  {req.receiptUrl && (
-                    <button
-                      type="button"
-                      onClick={() => setPreviewPhotoUrl(req.receiptUrl!)}
-                      className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1 whitespace-nowrap"
-                    >
-                      <ImageIcon className="w-3.5 h-3.5" />
-                      ดูบิล
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setEditingUrgentRequest(req)}
-                    className="btn btn-sm btn-outline-primary inline-flex items-center gap-1 whitespace-nowrap"
-                  >
-                    <Edit3 className="w-3.5 h-3.5" />
-                    แก้ไข
-                  </button>
-                  {effectiveStatus === 'pending_review' ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => openImportUrgentModal(req)}
-                        className="btn btn-sm btn-success fw-semibold flex-1 whitespace-nowrap"
-                      >
-                        {isBrokenLink ? 'นำเข้าบัญชีใหม่และอนุมัติ' : 'นำเข้าบัญชีและอนุมัติ'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleRejectUrgentRequest(req)}
-                        className="btn btn-sm btn-outline-secondary whitespace-nowrap"
-                      >
-                        ปฏิเสธ
-                      </button>
-                      <button
-                        type="button"
-                        disabled={deletingUrgentId === req.id}
-                        onClick={() => void handleDeleteUrgentRequest(req)}
-                        aria-label={`ลบคำขอ ${req.voucherNo}`}
-                        className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
-                      >
-                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                        <span>{deletingUrgentId === req.id ? 'กำลังลบ...' : 'ลบ'}</span>
-                      </button>
-                    </>
-                  ) : (
-                    <div className="ms-auto inline-flex items-center gap-2">
-                      <span
-                        className={`font-semibold ${
-                          effectiveStatus === 'imported' || effectiveStatus === 'approved'
-                            ? 'text-emerald-700'
-                            : 'text-slate-500'
-                        }`}
-                        title={
-                          matchedExpense
-                            ? `เชื่อมกับรายจ่าย ${matchedExpense.emergencyVoucherNo || matchedExpense.id}`
-                            : undefined
-                        }
-                      >
-                        {effectiveStatus === 'imported'
-                          ? 'นำเข้าบัญชีแล้ว ✓'
-                          : effectiveStatus === 'rejected'
-                            ? 'ปฏิเสธแล้ว'
-                            : 'อนุมัติแล้ว'}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={deletingUrgentId === req.id}
-                        onClick={() => void handleDeleteUrgentRequest(req)}
-                        aria-label={`ลบคำขอ ${req.voucherNo}`}
-                        className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
-                      >
-                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                        <span>{deletingUrgentId === req.id ? 'กำลังลบ...' : 'ลบ'}</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
+            {filteredUrgentRequests.length === 0 ? (
+              <div className="bg-white border border-amber-200 rounded-xl py-8 px-4 text-center space-y-2">
+                <div className="text-sm text-slate-600">ไม่พบคำขอเบิกด่วนตามเงื่อนไขที่กรอง</div>
+                <button
+                  type="button"
+                  onClick={resetUrgentFilters}
+                  className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  ล้างตัวกรอง
+                </button>
               </div>
-              );
-            })}
+            ) : (
+              groupedUrgentRequests.map((group) => {
+                const isCollapsed =
+                  urgentGroupBy !== 'none' && Boolean(collapsedUrgentGroups[group.key]);
+                return (
+                  <div key={group.key} className="space-y-2.5">
+                    {urgentGroupBy !== 'none' && (
+                      <div className="bg-amber-100/80 border border-amber-200 rounded-xl px-3.5 py-2.5">
+                        <LedgerGroupHeaderContent
+                          groupBy={urgentGroupBy}
+                          title={group.title}
+                          itemCount={group.items.length}
+                          totalNet={group.totalNet}
+                          pendingCount={group.pendingCount}
+                          pendingAmount={group.pendingAmount}
+                          pendingLabel="รอตรวจ"
+                          collapsed={isCollapsed}
+                          onToggle={() =>
+                            setCollapsedUrgentGroups((prev) => ({
+                              ...prev,
+                              [group.key]: !prev[group.key],
+                            }))
+                          }
+                        />
+                      </div>
+                    )}
+                    {!isCollapsed &&
+                      group.items.map((req) => {
+                        const effectiveStatus = getEffectiveUrgentRequestStatus(req, expenses);
+                        const matchedExpense = findMatchedExpenseForUrgentRequest(req, expenses);
+                        const isBrokenLink =
+                          expenses.length > 0 && hasBrokenExpenseLink(req, expenses);
+                        const inferredCat = inferExpenseCategoryLabel({
+                          description: req.description,
+                          vendorName: req.vendorName,
+                          projectName: req.projectName,
+                        });
+                        return (
+                          <div
+                            key={req.id}
+                            className="bg-white border border-amber-200 rounded-xl p-3.5 space-y-2.5 text-xs"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <div className="font-mono-num font-bold text-rose-700">
+                                  {req.voucherNo}
+                                </div>
+                                <div className="text-slate-500 font-mono-num">
+                                  {formatShortDate(req.paymentDate)}
+                                </div>
+                              </div>
+                              <div className="text-end font-mono-num">
+                                <div className="text-slate-500">ยอดสุทธิ</div>
+                                <div className="text-base font-bold text-slate-900">
+                                  ฿{formatTHB(req.netPaid)}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div>
+                              <div className="font-semibold text-sm text-slate-900">
+                                {req.payerName}{' '}
+                                <span className="text-xs font-normal text-slate-500">
+                                  ({req.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน'})
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1">
+                                {req.submitterLineId && (
+                                  <span className="text-emerald-800 font-mono-num font-semibold inline-flex items-center gap-1">
+                                    <MessageCircle className="w-3 h-3" />
+                                    {req.submitterLineId}
+                                  </span>
+                                )}
+                                {req.submitterPhone && (
+                                  <a
+                                    href={`tel:${req.submitterPhone}`}
+                                    className="text-blue-700 font-mono-num inline-flex items-center gap-1 hover:underline"
+                                  >
+                                    <Phone className="w-3 h-3" />
+                                    {req.submitterPhone}
+                                  </a>
+                                )}
+                                {req.submitterEmail && (
+                                  <a
+                                    href={`mailto:${req.submitterEmail}`}
+                                    className="text-slate-600 inline-flex items-center gap-1 hover:underline break-all"
+                                  >
+                                    <Mail className="w-3 h-3 shrink-0" />
+                                    {req.submitterEmail}
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-100 space-y-0.5">
+                              <div className="font-semibold text-slate-800 thai-prose">
+                                {req.projectName}
+                              </div>
+                              <div className="text-[11px] text-slate-500">
+                                ประเภท: {inferredCat}
+                              </div>
+                              {req.vendorName && (
+                                <div className="text-[11px] text-slate-700 thai-prose">
+                                  ร้านค้า/ปลายทาง:{' '}
+                                  <span className="font-medium">{req.vendorName}</span>
+                                  {req.vendorTaxId ? ` (${req.vendorTaxId})` : ''}
+                                </div>
+                              )}
+                              <div className="text-slate-600 thai-prose">{req.description}</div>
+                              {req.urgencyReason && (
+                                <div className="text-[11px] text-rose-700 thai-prose">
+                                  เร่งด่วน: {req.urgencyReason}
+                                </div>
+                              )}
+                              {req.reviewNotes && (
+                                <div className="text-[11px] text-blue-800 bg-blue-50 border border-blue-200 rounded px-2 py-0.5 mt-1 thai-prose">
+                                  แก้ไขโดยบัญชี: {req.reviewNotes}
+                                </div>
+                              )}
+                              {isBrokenLink && (
+                                <div className="text-[11px] text-rose-800 bg-rose-50 border border-rose-200 rounded px-2 py-0.5 mt-1 thai-prose font-semibold">
+                                  สถานะเดิมค้างว่านำเข้าแล้ว แต่ไม่พบข้อมูลในบัญชีรายจ่าย (แนะนำนำเข้าใหม่)
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                              {req.receiptUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewPhotoUrl(req.receiptUrl!)}
+                                  className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <ImageIcon className="w-3.5 h-3.5" />
+                                  ดูบิล
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setEditingUrgentRequest(req)}
+                                className="btn btn-sm btn-outline-primary inline-flex items-center gap-1 whitespace-nowrap"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                                แก้ไข
+                              </button>
+                              {effectiveStatus === 'pending_review' ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openImportUrgentModal(req)}
+                                    className="btn btn-sm btn-success fw-semibold flex-1 whitespace-nowrap"
+                                  >
+                                    {isBrokenLink ? 'นำเข้าบัญชีใหม่และอนุมัติ' : 'นำเข้าบัญชีและอนุมัติ'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRejectUrgentRequest(req)}
+                                    className="btn btn-sm btn-outline-secondary whitespace-nowrap"
+                                  >
+                                    ปฏิเสธ
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={deletingUrgentId === req.id}
+                                    onClick={() => void handleDeleteUrgentRequest(req)}
+                                    aria-label={`ลบคำขอ ${req.voucherNo}`}
+                                    className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                    <span>{deletingUrgentId === req.id ? 'กำลังลบ...' : 'ลบ'}</span>
+                                  </button>
+                                </>
+                              ) : (
+                                <div className="ms-auto inline-flex items-center gap-2">
+                                  <span
+                                    className={`font-semibold ${
+                                      effectiveStatus === 'imported' ||
+                                      effectiveStatus === 'approved'
+                                        ? 'text-emerald-700'
+                                        : 'text-slate-500'
+                                    }`}
+                                    title={
+                                      matchedExpense
+                                        ? `เชื่อมกับรายจ่าย ${matchedExpense.emergencyVoucherNo || matchedExpense.id}`
+                                        : undefined
+                                    }
+                                  >
+                                    {effectiveStatus === 'imported'
+                                      ? 'นำเข้าบัญชีแล้ว ✓'
+                                      : effectiveStatus === 'rejected'
+                                        ? 'ปฏิเสธแล้ว'
+                                        : 'อนุมัติแล้ว'}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={deletingUrgentId === req.id}
+                                    onClick={() => void handleDeleteUrgentRequest(req)}
+                                    aria-label={`ลบคำขอ ${req.voucherNo}`}
+                                    className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                    <span>{deletingUrgentId === req.id ? 'กำลังลบ...' : 'ลบ'}</span>
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                );
+              })
+            )}
           </div>
 
           {/* Tablet & Desktop Table */}
@@ -1432,375 +1905,556 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                 <tr>
                   <th>รหัสอ้างอิง / วันที่</th>
                   <th>ผู้ส่งเรื่องและช่องทางติดต่อกลับ</th>
-                  <th>งาน / รายละเอียด</th>
+                  <th>งาน / ประเภท / รายละเอียด</th>
                   <th className="text-end font-mono-num">ยอดสุทธิ</th>
                   <th className="text-center">หลักฐาน</th>
                   <th className="text-end">จัดการ / นำเข้าบัญชี</th>
                 </tr>
               </thead>
               <tbody>
-                {urgentRequests.map((req) => {
-                  const effectiveStatus = getEffectiveUrgentRequestStatus(req, expenses);
-                  const matchedExpense = findMatchedExpenseForUrgentRequest(req, expenses);
-                  const isBrokenLink =
-                    expenses.length > 0 && hasBrokenExpenseLink(req, expenses);
-                  return (
-                  <tr key={req.id}>
-                    <td>
-                      <div className="font-mono-num font-bold text-rose-700 text-xs">
-                        {req.voucherNo}
-                      </div>
-                      <div className="text-xs text-slate-500 font-mono-num">
-                        {formatShortDate(req.paymentDate)}
-                      </div>
-                    </td>
-                    <td>
-                      <div className="font-semibold text-slate-900">
-                        {req.payerName}{' '}
-                        <span className="text-xs text-slate-500">
-                          ({req.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน'})
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 text-xs mt-0.5">
-                        {req.submitterLineId && (
-                          <span className="text-emerald-800 font-mono-num font-semibold inline-flex items-center gap-1">
-                            <MessageCircle className="w-3 h-3" />
-                            {req.submitterLineId}
-                          </span>
-                        )}
-                        {req.submitterPhone && (
-                          <a
-                            href={`tel:${req.submitterPhone}`}
-                            className="text-blue-700 font-mono-num inline-flex items-center gap-1 hover:underline"
-                          >
-                            <Phone className="w-3 h-3" />
-                            {req.submitterPhone}
-                          </a>
-                        )}
-                        {req.submitterEmail && (
-                          <a
-                            href={`mailto:${req.submitterEmail}`}
-                            className="text-slate-600 inline-flex items-center gap-1 hover:underline"
-                          >
-                            <Mail className="w-3 h-3" />
-                            {req.submitterEmail}
-                          </a>
-                        )}
-                      </div>
-                    </td>
-                    <td>
-                      <div className="font-semibold text-slate-800">{req.projectName}</div>
-                      {req.vendorName && (
-                        <div className="text-[11.5px] text-slate-700">
-                          ร้านค้า: <span className="font-medium">{req.vendorName}</span>
-                          {req.vendorTaxId ? ` (${req.vendorTaxId})` : ''}
-                        </div>
-                      )}
-                      <div className="text-xs text-slate-600">{req.description}</div>
-                      {req.urgencyReason && (
-                        <div className="text-[11px] text-rose-700">
-                          เร่งด่วน: {req.urgencyReason}
-                        </div>
-                      )}
-                      {req.reviewNotes && (
-                        <div className="inline-block text-[11px] text-blue-800 bg-blue-50 border border-blue-200 rounded px-1.5 py-0.5 mt-0.5">
-                          แก้ไขโดยบัญชี: {req.reviewNotes}
-                        </div>
-                      )}
-                      {isBrokenLink && (
-                        <div className="inline-block text-[11px] text-rose-800 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5 mt-0.5 font-semibold">
-                          ไม่พบข้อมูลในรายจ่ายบัญชี (แนะนำนำเข้าใหม่)
-                        </div>
-                      )}
-                    </td>
-                    <td className="text-end font-mono-num font-bold text-slate-900">
-                      ฿{formatTHB(req.netPaid)}
-                    </td>
-                    <td className="text-center">
-                      {req.receiptUrl ? (
+                {filteredUrgentRequests.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="text-center py-10 text-slate-500">
+                      <div className="space-y-2">
+                        <div>ไม่พบคำขอเบิกด่วนตามเงื่อนไขที่กรอง</div>
                         <button
                           type="button"
-                          onClick={() => setPreviewPhotoUrl(req.receiptUrl!)}
-                          className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1 whitespace-nowrap"
+                          onClick={resetUrgentFilters}
+                          className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1"
                         >
-                          <ImageIcon className="w-3.5 h-3.5" />
-                          ดูบิล
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          ล้างตัวกรอง
                         </button>
-                      ) : (
-                        <span className="text-xs text-slate-400">ไม่มีรูป</span>
-                      )}
-                    </td>
-                    <td className="text-end">
-                      {effectiveStatus === 'pending_review' ? (
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setEditingUrgentRequest(req)}
-                            className="btn btn-sm btn-outline-primary inline-flex items-center gap-1 whitespace-nowrap"
-                            title="แก้ไขข้อมูลที่ผู้ส่งพิมพ์ผิด"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                            แก้ไข
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openImportUrgentModal(req)}
-                            className="btn btn-sm btn-success fw-semibold whitespace-nowrap"
-                          >
-                            {isBrokenLink ? 'นำเข้าบัญชีใหม่' : 'นำเข้าบัญชีและอนุมัติ'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRejectUrgentRequest(req)}
-                            className="btn btn-sm btn-outline-secondary whitespace-nowrap"
-                          >
-                            ปฏิเสธ
-                          </button>
-                          <button
-                            type="button"
-                            disabled={deletingUrgentId === req.id}
-                            onClick={() => void handleDeleteUrgentRequest(req)}
-                            aria-label={`ลบคำขอ ${req.voucherNo}`}
-                            className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
-                          >
-                            <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                            <span>{deletingUrgentId === req.id ? 'กำลังลบ...' : 'ลบ'}</span>
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="inline-flex items-center gap-1.5">
-                          <span
-                            className={`text-xs font-semibold me-1 ${
-                              effectiveStatus === 'imported' || effectiveStatus === 'approved'
-                                ? 'text-emerald-700'
-                                : 'text-slate-500'
-                            }`}
-                            title={
-                              matchedExpense
-                                ? `เชื่อมกับรายจ่าย ${matchedExpense.emergencyVoucherNo || matchedExpense.id}`
-                                : undefined
-                            }
-                          >
-                            {effectiveStatus === 'imported'
-                              ? 'นำเข้าบัญชีแล้ว ✓'
-                              : effectiveStatus === 'rejected'
-                                ? 'ปฏิเสธแล้ว'
-                                : 'อนุมัติแล้ว'}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setEditingUrgentRequest(req)}
-                            className="btn btn-sm btn-outline-primary inline-flex items-center gap-1 whitespace-nowrap"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                            แก้ไข
-                          </button>
-                          <button
-                            type="button"
-                            disabled={deletingUrgentId === req.id}
-                            onClick={() => void handleDeleteUrgentRequest(req)}
-                            aria-label={`ลบคำขอ ${req.voucherNo}`}
-                            className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
-                          >
-                            <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                            <span>{deletingUrgentId === req.id ? 'กำลังลบ...' : 'ลบ'}</span>
-                          </button>
-                        </div>
-                      )}
+                      </div>
                     </td>
                   </tr>
-                  );
-                })}
+                ) : (
+                  groupedUrgentRequests.map((group) => {
+                    const isCollapsed =
+                      urgentGroupBy !== 'none' && Boolean(collapsedUrgentGroups[group.key]);
+                    return (
+                      <React.Fragment key={group.key}>
+                        {urgentGroupBy !== 'none' && (
+                          <tr className="bg-amber-100/60 border-y border-amber-200">
+                            <td colSpan={6} className="px-3 py-2">
+                              <LedgerGroupHeaderContent
+                                groupBy={urgentGroupBy}
+                                title={group.title}
+                                itemCount={group.items.length}
+                                totalNet={group.totalNet}
+                                pendingCount={group.pendingCount}
+                                pendingAmount={group.pendingAmount}
+                                pendingLabel="รอตรวจ"
+                                collapsed={isCollapsed}
+                                onToggle={() =>
+                                  setCollapsedUrgentGroups((prev) => ({
+                                    ...prev,
+                                    [group.key]: !prev[group.key],
+                                  }))
+                                }
+                              />
+                            </td>
+                          </tr>
+                        )}
+                        {!isCollapsed &&
+                          group.items.map((req) => {
+                            const effectiveStatus = getEffectiveUrgentRequestStatus(req, expenses);
+                            const matchedExpense = findMatchedExpenseForUrgentRequest(
+                              req,
+                              expenses
+                            );
+                            const isBrokenLink =
+                              expenses.length > 0 && hasBrokenExpenseLink(req, expenses);
+                            const inferredCat = inferExpenseCategoryLabel({
+                              description: req.description,
+                              vendorName: req.vendorName,
+                              projectName: req.projectName,
+                            });
+                            return (
+                              <tr key={req.id}>
+                                <td>
+                                  <div className="font-mono-num font-bold text-rose-700 text-xs">
+                                    {req.voucherNo}
+                                  </div>
+                                  <div className="text-xs text-slate-500 font-mono-num">
+                                    {formatShortDate(req.paymentDate)}
+                                  </div>
+                                </td>
+                                <td>
+                                  <div className="font-semibold text-slate-900">
+                                    {req.payerName}{' '}
+                                    <span className="text-xs text-slate-500">
+                                      ({req.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน'})
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2 text-xs mt-0.5">
+                                    {req.submitterLineId && (
+                                      <span className="text-emerald-800 font-mono-num font-semibold inline-flex items-center gap-1">
+                                        <MessageCircle className="w-3 h-3" />
+                                        {req.submitterLineId}
+                                      </span>
+                                    )}
+                                    {req.submitterPhone && (
+                                      <a
+                                        href={`tel:${req.submitterPhone}`}
+                                        className="text-blue-700 font-mono-num inline-flex items-center gap-1 hover:underline"
+                                      >
+                                        <Phone className="w-3 h-3" />
+                                        {req.submitterPhone}
+                                      </a>
+                                    )}
+                                    {req.submitterEmail && (
+                                      <a
+                                        href={`mailto:${req.submitterEmail}`}
+                                        className="text-slate-600 inline-flex items-center gap-1 hover:underline"
+                                      >
+                                        <Mail className="w-3 h-3" />
+                                        {req.submitterEmail}
+                                      </a>
+                                    )}
+                                  </div>
+                                </td>
+                                <td>
+                                  <div className="font-semibold text-slate-800">
+                                    {req.projectName}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500">{inferredCat}</div>
+                                  {req.vendorName && (
+                                    <div className="text-[11.5px] text-slate-700">
+                                      ร้านค้า: <span className="font-medium">{req.vendorName}</span>
+                                      {req.vendorTaxId ? ` (${req.vendorTaxId})` : ''}
+                                    </div>
+                                  )}
+                                  <div className="text-xs text-slate-600">{req.description}</div>
+                                  {req.urgencyReason && (
+                                    <div className="text-[11px] text-rose-700">
+                                      เร่งด่วน: {req.urgencyReason}
+                                    </div>
+                                  )}
+                                  {req.reviewNotes && (
+                                    <div className="inline-block text-[11px] text-blue-800 bg-blue-50 border border-blue-200 rounded px-1.5 py-0.5 mt-0.5">
+                                      แก้ไขโดยบัญชี: {req.reviewNotes}
+                                    </div>
+                                  )}
+                                  {isBrokenLink && (
+                                    <div className="inline-block text-[11px] text-rose-800 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5 mt-0.5 font-semibold">
+                                      ไม่พบข้อมูลในรายจ่ายบัญชี (แนะนำนำเข้าใหม่)
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="text-end font-mono-num font-bold text-slate-900">
+                                  ฿{formatTHB(req.netPaid)}
+                                </td>
+                                <td className="text-center">
+                                  {req.receiptUrl ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewPhotoUrl(req.receiptUrl!)}
+                                      className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1 whitespace-nowrap"
+                                    >
+                                      <ImageIcon className="w-3.5 h-3.5" />
+                                      ดูบิล
+                                    </button>
+                                  ) : (
+                                    <span className="text-xs text-slate-400">ไม่มีรูป</span>
+                                  )}
+                                </td>
+                                <td className="text-end">
+                                  {effectiveStatus === 'pending_review' ? (
+                                    <div className="inline-flex items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingUrgentRequest(req)}
+                                        className="btn btn-sm btn-outline-primary inline-flex items-center gap-1 whitespace-nowrap"
+                                        title="แก้ไขข้อมูลที่ผู้ส่งพิมพ์ผิด"
+                                      >
+                                        <Edit3 className="w-3.5 h-3.5" />
+                                        แก้ไข
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => openImportUrgentModal(req)}
+                                        className="btn btn-sm btn-success fw-semibold whitespace-nowrap"
+                                      >
+                                        {isBrokenLink ? 'นำเข้าบัญชีใหม่' : 'นำเข้าบัญชีและอนุมัติ'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRejectUrgentRequest(req)}
+                                        className="btn btn-sm btn-outline-secondary whitespace-nowrap"
+                                      >
+                                        ปฏิเสธ
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={deletingUrgentId === req.id}
+                                        onClick={() => void handleDeleteUrgentRequest(req)}
+                                        aria-label={`ลบคำขอ ${req.voucherNo}`}
+                                        className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                        <span>{deletingUrgentId === req.id ? 'กำลังลบ...' : 'ลบ'}</span>
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div className="inline-flex items-center gap-1.5">
+                                      <span
+                                        className={`text-xs font-semibold me-1 ${
+                                          effectiveStatus === 'imported' ||
+                                          effectiveStatus === 'approved'
+                                            ? 'text-emerald-700'
+                                            : 'text-slate-500'
+                                        }`}
+                                        title={
+                                          matchedExpense
+                                            ? `เชื่อมกับรายจ่าย ${matchedExpense.emergencyVoucherNo || matchedExpense.id}`
+                                            : undefined
+                                        }
+                                      >
+                                        {effectiveStatus === 'imported'
+                                          ? 'นำเข้าบัญชีแล้ว ✓'
+                                          : effectiveStatus === 'rejected'
+                                            ? 'ปฏิเสธแล้ว'
+                                            : 'อนุมัติแล้ว'}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingUrgentRequest(req)}
+                                        className="btn btn-sm btn-outline-primary inline-flex items-center gap-1 whitespace-nowrap"
+                                      >
+                                        <Edit3 className="w-3.5 h-3.5" />
+                                        แก้ไข
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={deletingUrgentId === req.id}
+                                        onClick={() => void handleDeleteUrgentRequest(req)}
+                                        aria-label={`ลบคำขอ ${req.voucherNo}`}
+                                        className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                        <span>{deletingUrgentId === req.id ? 'กำลังลบ...' : 'ลบ'}</span>
+                                      </button>
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </React.Fragment>
+                    );
+                  })
+                )}
               </tbody>
             </table>
           </div>
         </div>
       )}
 
-      {/* Filters */}
-      <div className="figma-card p-3.5 sm:p-4">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex lg:flex-wrap items-center gap-2.5">
-          <div className="relative sm:col-span-2 lg:flex-1 lg:max-w-sm">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              className="form-control !pl-9"
-              placeholder="ค้นหาเลขที่ ECV, ชื่อผู้สำรองจ่าย, โปรเจกต์..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </div>
-
-          <select
-            className="form-select w-full lg:w-auto lg:min-w-[170px]"
-            value={filterPayerType}
-            onChange={(e) => setFilterPayerType(e.target.value as 'all' | EmergencyPayerType)}
-          >
-            <option value="all">ผู้สำรองจ่ายทั้งหมด</option>
-            <option value="employee">พนักงานบริษัท</option>
-            <option value="supplier">ซัพพลายเยอร์</option>
-          </select>
-
-          <select
-            className="form-select w-full lg:w-auto lg:min-w-[190px]"
-            value={filterStatus}
-            onChange={(e) => setFilterStatus(e.target.value as 'all' | EmergencyCashStatus)}
-          >
-            <option value="all">ทุกสถานะการเบิกคืน</option>
-            <option value="pending_reimburse">รอตรวจสอบ / เบิกคืน</option>
-            <option value="approved">อนุมัติแล้ว</option>
-            <option value="reimbursed">คืนเงินสดเรียบร้อย</option>
-          </select>
-        </div>
-      </div>
+      {/* Emergency Cash Ledger Filters, Date Range (Year/Month/Day), Sort, Grouping & Export */}
+      <LedgerFilterGroupBar
+        search={search}
+        onSearchChange={setSearch}
+        searchPlaceholder="ค้นหาเลขที่ ECV, ชื่อผู้สำรองจ่าย, ร้านค้า, โปรเจกต์, หมวดหมู่..."
+        dateFilter={dateFilter}
+        onDateFilterChange={setDateFilter}
+        availableYears={expenseDateChoices.years}
+        availableMonths={expenseDateChoices.months}
+        sortBy={sortBy}
+        onSortByChange={setSortBy}
+        groupBy={groupBy}
+        onGroupByChange={(g) => {
+          setGroupBy(g);
+          setCollapsedExpenseGroups({});
+        }}
+        groupOptions={DEFAULT_EMERGENCY_GROUP_OPTIONS}
+        extraFilters={[
+          {
+            id: 'emergency-payer-type',
+            label: 'ประเภทผู้สำรองจ่าย',
+            value: filterPayerType,
+            onChange: (val) => setFilterPayerType(val as 'all' | EmergencyPayerType),
+            minWidthClass: 'lg:min-w-[155px]',
+            options: [
+              { value: 'all', label: 'ผู้สำรองจ่ายทั้งหมด' },
+              { value: 'employee', label: 'พนักงานบริษัท' },
+              { value: 'supplier', label: 'ซัพพลายเยอร์' },
+            ],
+          },
+          {
+            id: 'emergency-payer-key',
+            label: 'ผู้สำรองจ่ายรายคน',
+            value: filterPayerKey,
+            onChange: setFilterPayerKey,
+            minWidthClass: 'lg:min-w-[205px]',
+            options: expensePayerOptions,
+          },
+          {
+            id: 'emergency-category',
+            label: 'ประเภทค่าใช้จ่าย',
+            value: filterCategory,
+            onChange: setFilterCategory,
+            minWidthClass: 'lg:min-w-[195px]',
+            options: expenseCategoryOptions,
+          },
+          {
+            id: 'emergency-status',
+            label: 'สถานะเบิกคืน',
+            value: filterStatus,
+            onChange: (val) => setFilterStatus(val as 'all' | EmergencyCashStatus),
+            minWidthClass: 'lg:min-w-[175px]',
+            options: [
+              { value: 'all', label: 'ทุกสถานะการเบิกคืน' },
+              { value: 'pending_reimburse', label: 'รอตรวจสอบ / เบิกคืน' },
+              { value: 'approved', label: 'อนุมัติจ่ายคืนแล้ว' },
+              { value: 'reimbursed', label: 'คืนเงินสดเรียบร้อย' },
+            ],
+          },
+        ]}
+        totalRawCount={emergencyExpenses.length}
+        filteredCount={filtered.length}
+        filteredNetTotal={filteredNetTotal}
+        pendingCount={filteredPendingReimburse.count}
+        pendingAmount={filteredPendingReimburse.amount}
+        groupCount={groupedEmergencyExpenses.length}
+        allCollapsed={
+          groupBy !== 'none' &&
+          groupedEmergencyExpenses.length > 0 &&
+          groupedEmergencyExpenses.every((g) => Boolean(collapsedExpenseGroups[g.key]))
+        }
+        onToggleCollapseAll={() => {
+          const allCurCollapsed = groupedEmergencyExpenses.every((g) =>
+            Boolean(collapsedExpenseGroups[g.key])
+          );
+          const next: Record<string, boolean> = {};
+          if (!allCurCollapsed) {
+            for (const g of groupedEmergencyExpenses) next[g.key] = true;
+          }
+          setCollapsedExpenseGroups(next);
+        }}
+        hasActiveFilters={expenseHasActiveFilters}
+        onResetFilters={resetExpenseFilters}
+        onExportExcel={() =>
+          exportFilteredExpensesExcel(sortedFlatExpenses, company, {
+            filePrefix: 'Jaikla_Emergency_Cash',
+            sheetName: 'Emergency Cash',
+            periodNote:
+              dateFilter.exactDate ||
+              (dateFilter.month !== 'all'
+                ? dateFilter.month
+                : dateFilter.year !== 'all'
+                  ? `ปี ${dateFilter.year}`
+                  : 'ทั้งหมด'),
+          })
+        }
+      />
 
       {/* Emergency Cash List (Mobile Cards + Tablet/Desktop Table) */}
       <div className="figma-card overflow-hidden">
         {/* Mobile Cards */}
         <div className="md:hidden divide-y divide-slate-200">
           {filtered.length === 0 ? (
-            <div className="text-center py-10 px-4 text-sm text-slate-500">
-              ยังไม่มีรายการค่าใช้จ่ายเงินสดฉุกเฉิน — กดปุ่ม &ldquo;บันทึกเบิกเงินสดฉุกเฉิน&rdquo; เพื่อเริ่มต้น
+            <div className="text-center py-10 px-4 text-sm text-slate-500 space-y-2.5">
+              <div>
+                {emergencyExpenses.length === 0
+                  ? 'ยังไม่มีรายการค่าใช้จ่ายเงินสดฉุกเฉิน — กดปุ่ม “บันทึกเบิกเงินสดฉุกเฉิน” เพื่อเริ่มต้น'
+                  : 'ไม่พบรายการเบิกจ่ายฉุกเฉินตามเงื่อนไขที่กรอง'}
+              </div>
+              {expenseHasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={resetExpenseFilters}
+                  className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  ล้างตัวกรอง
+                </button>
+              )}
             </div>
           ) : (
-            filtered.map((exp) => {
-              const status = exp.emergencyStatus || 'pending_reimburse';
-              const statusMeta = STATUS_META[status];
-              const isSupplier = exp.payerType === 'supplier';
-              const photoCount = (exp.receiptUrl ? 1 : 0) + (exp.extraPhotoUrl ? 1 : 0);
-
+            groupedEmergencyExpenses.map((group) => {
+              const isCollapsed =
+                groupBy !== 'none' && Boolean(collapsedExpenseGroups[group.key]);
               return (
-                <div key={exp.id} className="p-4 space-y-2.5 text-xs">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono-num font-bold text-rose-700">
-                          {exp.emergencyVoucherNo || `ECV-${exp.id.slice(0, 6).toUpperCase()}`}
-                        </span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded border text-[10.5px] font-semibold ${
-                            isSupplier
-                              ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                              : 'bg-sky-50 text-sky-700 border-sky-200'
-                          }`}
-                        >
-                          {isSupplier ? 'ซัพพลายเยอร์' : 'พนักงาน'}
-                        </span>
-                      </div>
-                      <div className="text-slate-500 font-mono-num mt-0.5">
-                        {formatShortDate(exp.paymentDate)}
-                      </div>
-                    </div>
-                    <div className="text-end font-mono-num shrink-0">
-                      <div className="text-slate-500">ยอดเบิกคืน</div>
-                      <div className="text-base font-bold text-slate-900">฿{formatTHB(exp.netPaid)}</div>
-                      {(() => {
-                        const vb = resolveExpenseVatBreakdown(exp);
-                        if (vb.treatment === 'deductible') {
-                          return (
-                            <div className="text-[10.5px] text-emerald-700 font-semibold">
-                              VAT เคลม: +฿{formatTHB(vb.claimableVat)}
-                            </div>
-                          );
+                <React.Fragment key={group.key}>
+                  {groupBy !== 'none' && (
+                    <div className="bg-slate-100/90 px-4 py-2.5">
+                      <LedgerGroupHeaderContent
+                        groupBy={groupBy}
+                        title={group.title}
+                        itemCount={group.items.length}
+                        totalNet={group.totalNet}
+                        pendingCount={group.pendingCount}
+                        pendingAmount={group.pendingAmount}
+                        pendingLabel="รอจ่ายคืน"
+                        collapsed={isCollapsed}
+                        onToggle={() =>
+                          setCollapsedExpenseGroups((prev) => ({
+                            ...prev,
+                            [group.key]: !prev[group.key],
+                          }))
                         }
-                        if (vb.treatment === 'non_deductible') {
-                          return (
-                            <div className="text-[10.5px] text-amber-800">
-                              ฐาน ฿{formatTHB(vb.baseBeforeVat)} + VAT ต้องห้าม ฿{formatTHB(vb.nonDeductibleVat)}
+                      />
+                    </div>
+                  )}
+                  {!isCollapsed &&
+                    group.items.map((exp) => {
+                      const status = exp.emergencyStatus || 'pending_reimburse';
+                      const statusMeta = STATUS_META[status];
+                      const isSupplier = exp.payerType === 'supplier';
+                      const photoCount = (exp.receiptUrl ? 1 : 0) + (exp.extraPhotoUrl ? 1 : 0);
+                      const inferredCat = inferExpenseCategoryLabel({
+                        categoryName: exp.categoryName,
+                        description: exp.description,
+                        vendorName: exp.supplierName,
+                        projectName: exp.eventName,
+                      });
+
+                      return (
+                        <div key={exp.id} className="p-4 space-y-2.5 text-xs">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono-num font-bold text-rose-700">
+                                  {exp.emergencyVoucherNo || `ECV-${exp.id.slice(0, 6).toUpperCase()}`}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10.5px] font-semibold ${
+                                    isSupplier
+                                      ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                      : 'bg-sky-50 text-sky-700 border-sky-200'
+                                  }`}
+                                >
+                                  {isSupplier ? 'ซัพพลายเยอร์' : 'พนักงาน'}
+                                </span>
+                              </div>
+                              <div className="text-slate-500 font-mono-num mt-0.5">
+                                {formatShortDate(exp.paymentDate)}
+                              </div>
                             </div>
-                          );
-                        }
-                        return null;
-                      })()}
-                    </div>
-                  </div>
+                            <div className="text-end font-mono-num shrink-0">
+                              <div className="text-slate-500">ยอดเบิกคืน</div>
+                              <div className="text-base font-bold text-slate-900">
+                                ฿{formatTHB(exp.netPaid)}
+                              </div>
+                              {(() => {
+                                const vb = resolveExpenseVatBreakdown(exp);
+                                if (vb.treatment === 'deductible') {
+                                  return (
+                                    <div className="text-[10.5px] text-emerald-700 font-semibold">
+                                      VAT เคลม: +฿{formatTHB(vb.claimableVat)}
+                                    </div>
+                                  );
+                                }
+                                if (vb.treatment === 'non_deductible') {
+                                  return (
+                                    <div className="text-[10.5px] text-amber-800">
+                                      ฐาน ฿{formatTHB(vb.baseBeforeVat)} + VAT ต้องห้าม ฿
+                                      {formatTHB(vb.nonDeductibleVat)}
+                                    </div>
+                                  );
+                                }
+                                return null;
+                              })()}
+                            </div>
+                          </div>
 
-                  <div>
-                    <div className="font-semibold text-sm text-slate-900 thai-prose">
-                      {formatThaiLineBreaks(exp.payerName || exp.supplierName)}
-                      {exp.payerPhone ? ` · ${exp.payerPhone}` : ''}
-                    </div>
-                    <div className="font-medium text-slate-800 thai-prose mt-0.5">
-                      {formatThaiLineBreaks(exp.eventName)}
-                    </div>
-                    <div className="text-slate-600 thai-prose">{formatThaiLineBreaks(exp.description)}</div>
-                    {exp.urgencyReason && (
-                      <div className="text-[11px] text-rose-700 mt-0.5 thai-prose">
-                        เหตุผลฉุกเฉิน: {formatThaiLineBreaks(exp.urgencyReason)}
-                      </div>
-                    )}
-                  </div>
+                          <div>
+                            <div className="font-semibold text-sm text-slate-900 thai-prose">
+                              {formatThaiLineBreaks(exp.payerName || exp.supplierName)}
+                              {exp.payerPhone ? ` · ${exp.payerPhone}` : ''}
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              หมวดหมู่: {inferredCat}
+                            </div>
+                            <div className="font-medium text-slate-800 thai-prose mt-0.5">
+                              {formatThaiLineBreaks(exp.eventName)}
+                            </div>
+                            <div className="text-slate-600 thai-prose">
+                              {formatThaiLineBreaks(exp.description)}
+                            </div>
+                            {exp.urgencyReason && (
+                              <div className="text-[11px] text-rose-700 mt-0.5 thai-prose">
+                                เหตุผลฉุกเฉิน: {formatThaiLineBreaks(exp.urgencyReason)}
+                              </div>
+                            )}
+                          </div>
 
-                  <div>
-                    <select
-                      aria-label="สถานะการเบิกคืนเงินสด"
-                      className={`form-select form-select-sm text-xs font-semibold border w-full ${statusMeta.badgeCls}`}
-                      value={status}
-                      onChange={(e) => handleStatusChange(exp, e.target.value as EmergencyCashStatus)}
-                    >
-                      <option value="pending_reimburse">รอตรวจสอบ / เบิกคืน</option>
-                      <option value="approved">อนุมัติจ่ายคืนแล้ว</option>
-                      <option value="reimbursed">คืนเงินสดเรียบร้อย</option>
-                    </select>
-                  </div>
+                          <div>
+                            <select
+                              aria-label="สถานะการเบิกคืนเงินสด"
+                              className={`form-select form-select-sm text-xs font-semibold border w-full ${statusMeta.badgeCls}`}
+                              value={status}
+                              onChange={(e) =>
+                                handleStatusChange(exp, e.target.value as EmergencyCashStatus)
+                              }
+                            >
+                              <option value="pending_reimburse">รอตรวจสอบ / เบิกคืน</option>
+                              <option value="approved">อนุมัติจ่ายคืนแล้ว</option>
+                              <option value="reimbursed">คืนเงินสดเรียบร้อย</option>
+                            </select>
+                          </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    {(photoCount > 0 || exp.scanFileUrl) && exp.receiptUrl && (
-                      <button
-                        type="button"
-                        onClick={() => setPreviewPhotoUrl(exp.receiptUrl!)}
-                        className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1"
-                      >
-                        <ImageIcon className="w-3.5 h-3.5" />
-                        {exp.scanPageCount && exp.scanPageCount > 1
-                          ? `สแกน (${exp.scanPageCount} หน้า)`
-                          : 'ดูใบเสร็จ'}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setVoucherExpense(exp)}
-                      className="btn btn-sm btn-outline-primary inline-flex items-center gap-1"
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-                      ใบเบิก A4
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        sendEmergencyCashLineAlert(exp, company, {
-                          onOpenVoucherPrint: (target) => setVoucherExpense(target),
-                        })
-                      }
-                      className="btn btn-sm text-white inline-flex items-center gap-1"
-                      style={{ backgroundColor: '#06C755' }}
-                    >
-                      <MessageCircle className="w-3.5 h-3.5" />
-                      {exp.lineNotifiedAt ? 'LINE ซ้ำ' : 'แจ้ง LINE'}
-                    </button>
-                    <div className="ms-auto flex items-center gap-1.5">
-                      {status !== 'reimbursed' && (
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(exp)}
-                          className="btn btn-sm btn-light border"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        disabled={deletingExpenseId === exp.id}
-                        onClick={() => void handleDelete(exp)}
-                        aria-label={`ลบรายการ ${exp.emergencyVoucherNo || exp.id}`}
-                        className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
-                      >
-                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                        <span>{deletingExpenseId === exp.id ? 'กำลังลบ...' : 'ลบ'}</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
+                          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                            {(photoCount > 0 || exp.scanFileUrl) && exp.receiptUrl && (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewPhotoUrl(exp.receiptUrl!)}
+                                className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1"
+                              >
+                                <ImageIcon className="w-3.5 h-3.5" />
+                                {exp.scanPageCount && exp.scanPageCount > 1
+                                  ? `สแกน (${exp.scanPageCount} หน้า)`
+                                  : 'ดูใบเสร็จ'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setVoucherExpense(exp)}
+                              className="btn btn-sm btn-outline-primary inline-flex items-center gap-1"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                              ใบเบิก A4
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                sendEmergencyCashLineAlert(exp, company, {
+                                  onOpenVoucherPrint: (target) => setVoucherExpense(target),
+                                })
+                              }
+                              className="btn btn-sm text-white inline-flex items-center gap-1"
+                              style={{ backgroundColor: '#06C755' }}
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                              {exp.lineNotifiedAt ? 'LINE ซ้ำ' : 'แจ้ง LINE'}
+                            </button>
+                            <div className="ms-auto flex items-center gap-1.5">
+                              {status !== 'reimbursed' && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(exp)}
+                                  className="btn btn-sm btn-light border"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={deletingExpenseId === exp.id}
+                                onClick={() => void handleDelete(exp)}
+                                aria-label={`ลบรายการ ${exp.emergencyVoucherNo || exp.id}`}
+                                className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
+                              >
+                                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>{deletingExpenseId === exp.id ? 'กำลังลบ...' : 'ลบ'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </React.Fragment>
               );
             })
           )}
@@ -1812,7 +2466,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
               <tr>
                 <th className="px-4 py-3">เลขที่เอกสาร / วันที่</th>
                 <th className="px-4 py-3">ผู้สำรองจ่ายเงินสด</th>
-                <th className="px-4 py-3">โปรเจกต์ / รายการ และเหตุผลฉุกเฉิน</th>
+                <th className="px-4 py-3">โปรเจกต์ / หมวดหมู่ / รายละเอียด</th>
                 <th className="px-4 py-3 text-end">ยอดเบิกคืนสุทธิ</th>
                 <th className="px-4 py-3 text-center">รูปหลักฐาน</th>
                 <th className="px-4 py-3 text-center">สถานะเบิกคืน</th>
@@ -1823,199 +2477,263 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
               {filtered.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="text-center py-12 text-slate-500">
-                    ยังไม่มีรายการค่าใช้จ่ายเงินสดฉุกเฉิน — กดปุ่ม &ldquo;บันทึกเบิกเงินสดฉุกเฉิน&rdquo; เพื่อเริ่มต้น
+                    <div className="space-y-2.5">
+                      <div>
+                        {emergencyExpenses.length === 0
+                          ? 'ยังไม่มีรายการค่าใช้จ่ายเงินสดฉุกเฉิน — กดปุ่ม “บันทึกเบิกเงินสดฉุกเฉิน” เพื่อเริ่มต้น'
+                          : 'ไม่พบรายการเบิกจ่ายฉุกเฉินตามเงื่อนไขที่กรอง'}
+                      </div>
+                      {expenseHasActiveFilters && (
+                        <button
+                          type="button"
+                          onClick={resetExpenseFilters}
+                          className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          ล้างตัวกรอง
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ) : (
-                filtered.map((exp) => {
-                  const status = exp.emergencyStatus || 'pending_reimburse';
-                  const statusMeta = STATUS_META[status];
-                  const isSupplier = exp.payerType === 'supplier';
-                  const photoCount =
-                    (exp.receiptUrl ? 1 : 0) + (exp.extraPhotoUrl ? 1 : 0);
-
+                groupedEmergencyExpenses.map((group) => {
+                  const isCollapsed =
+                    groupBy !== 'none' && Boolean(collapsedExpenseGroups[group.key]);
                   return (
-                    <tr key={exp.id}>
-                      <td className="px-4 py-3">
-                        <div className="font-mono-num font-bold text-rose-700 text-xs">
-                          {exp.emergencyVoucherNo || `ECV-${exp.id.slice(0, 6).toUpperCase()}`}
-                        </div>
-                        <div className="text-xs text-slate-500 font-mono-num">
-                          {formatShortDate(exp.paymentDate)}
-                        </div>
-                      </td>
+                    <React.Fragment key={group.key}>
+                      {groupBy !== 'none' && (
+                        <tr className="bg-slate-100/90 border-y border-slate-200">
+                          <td colSpan={7} className="px-4 py-2.5">
+                            <LedgerGroupHeaderContent
+                              groupBy={groupBy}
+                              title={group.title}
+                              itemCount={group.items.length}
+                              totalNet={group.totalNet}
+                              pendingCount={group.pendingCount}
+                              pendingAmount={group.pendingAmount}
+                              pendingLabel="รอจ่ายคืน"
+                              collapsed={isCollapsed}
+                              onToggle={() =>
+                                setCollapsedExpenseGroups((prev) => ({
+                                  ...prev,
+                                  [group.key]: !prev[group.key],
+                                }))
+                              }
+                            />
+                          </td>
+                        </tr>
+                      )}
+                      {!isCollapsed &&
+                        group.items.map((exp) => {
+                          const status = exp.emergencyStatus || 'pending_reimburse';
+                          const statusMeta = STATUS_META[status];
+                          const isSupplier = exp.payerType === 'supplier';
+                          const photoCount =
+                            (exp.receiptUrl ? 1 : 0) + (exp.extraPhotoUrl ? 1 : 0);
+                          const inferredCat = inferExpenseCategoryLabel({
+                            categoryName: exp.categoryName,
+                            description: exp.description,
+                            vendorName: exp.supplierName,
+                            projectName: exp.eventName,
+                          });
 
-                      <td className="px-4 py-3 wrap-cell">
-                        <div className="inline-flex items-center gap-1.5 text-xs font-semibold mb-0.5">
-                          <span
-                            className={`px-2 py-0.5 rounded border ${
-                              isSupplier
-                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                                : 'bg-sky-50 text-sky-700 border-sky-200'
-                            }`}
-                          >
-                            {isSupplier ? 'ซัพพลายเยอร์' : 'พนักงาน'}
-                          </span>
-                        </div>
-                        <div className="font-semibold text-slate-900 thai-prose">
-                          {formatThaiLineBreaks(exp.payerName || exp.supplierName)}
-                        </div>
-                        {exp.payerPhone && (
-                          <div className="text-xs text-slate-500 font-mono-num">
-                            โทร: {exp.payerPhone}
-                          </div>
-                        )}
-                      </td>
+                          return (
+                            <tr key={exp.id}>
+                              <td className="px-4 py-3">
+                                <div className="font-mono-num font-bold text-rose-700 text-xs">
+                                  {exp.emergencyVoucherNo || `ECV-${exp.id.slice(0, 6).toUpperCase()}`}
+                                </div>
+                                <div className="text-xs text-slate-500 font-mono-num">
+                                  {formatShortDate(exp.paymentDate)}
+                                </div>
+                              </td>
 
-                      <td className="px-4 py-3 wrap-cell">
-                        <div className="font-semibold text-slate-900 thai-prose">
-                          {formatThaiLineBreaks(exp.eventName)}
-                        </div>
-                        <div className="text-xs text-slate-700 thai-prose">
-                          {formatThaiLineBreaks(exp.description)}
-                        </div>
-                        {exp.urgencyReason && (
-                          <div className="text-[11.5px] text-rose-700 mt-0.5 thai-prose">
-                            เหตุผลฉุกเฉิน: {formatThaiLineBreaks(exp.urgencyReason)}
-                          </div>
-                        )}
-                      </td>
+                              <td className="px-4 py-3 wrap-cell">
+                                <div className="inline-flex items-center gap-1.5 text-xs font-semibold mb-0.5">
+                                  <span
+                                    className={`px-2 py-0.5 rounded border ${
+                                      isSupplier
+                                        ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                        : 'bg-sky-50 text-sky-700 border-sky-200'
+                                    }`}
+                                  >
+                                    {isSupplier ? 'ซัพพลายเยอร์' : 'พนักงาน'}
+                                  </span>
+                                </div>
+                                <div className="font-semibold text-slate-900 thai-prose">
+                                  {formatThaiLineBreaks(exp.payerName || exp.supplierName)}
+                                </div>
+                                {exp.payerPhone && (
+                                  <div className="text-xs text-slate-500 font-mono-num">
+                                    โทร: {exp.payerPhone}
+                                  </div>
+                                )}
+                              </td>
 
-                      <td className="px-4 py-3 text-end font-mono-num">
-                        <div className="font-bold text-slate-900">฿{formatTHB(exp.netPaid)}</div>
-                        {(() => {
-                          const vb = resolveExpenseVatBreakdown(exp);
-                          if (vb.treatment === 'deductible') {
-                            return (
-                              <div className="text-[11px] text-emerald-700">
-                                ฐาน ฿{formatTHB(vb.baseBeforeVat)} + VAT ฿{formatTHB(vb.claimableVat)}
-                              </div>
-                            );
-                          }
-                          if (vb.treatment === 'non_deductible') {
-                            return (
-                              <div className="text-[11px] text-amber-800">
-                                ฐาน ฿{formatTHB(vb.baseBeforeVat)} + VAT ต้องห้าม ฿{formatTHB(vb.nonDeductibleVat)}
-                              </div>
-                            );
-                          }
-                          if (exp.whtAmount > 0) {
-                            return (
-                              <div className="text-[11px] text-slate-500">
-                                ฐาน ฿{formatTHB(exp.amount)}
-                              </div>
-                            );
-                          }
-                          return null;
-                        })()}
-                      </td>
+                              <td className="px-4 py-3 wrap-cell">
+                                <div className="font-semibold text-slate-900 thai-prose">
+                                  {formatThaiLineBreaks(exp.eventName)}
+                                </div>
+                                <div className="text-[11px] text-slate-500">{inferredCat}</div>
+                                {exp.supplierName &&
+                                  exp.supplierName !== exp.payerName && (
+                                    <div className="text-[11.5px] text-slate-700 thai-prose">
+                                      ร้านค้า: {formatThaiLineBreaks(exp.supplierName)}
+                                    </div>
+                                  )}
+                                <div className="text-xs text-slate-700 thai-prose">
+                                  {formatThaiLineBreaks(exp.description)}
+                                </div>
+                                {exp.urgencyReason && (
+                                  <div className="text-[11.5px] text-rose-700 mt-0.5 thai-prose">
+                                    เหตุผลฉุกเฉิน: {formatThaiLineBreaks(exp.urgencyReason)}
+                                  </div>
+                                )}
+                              </td>
 
-                      <td className="px-4 py-3 text-center">
-                        {photoCount > 0 || exp.scanFileUrl ? (
-                          <div className="inline-flex flex-col gap-1 items-center">
-                            {exp.receiptUrl && (
-                              <button
-                                type="button"
-                                onClick={() => setPreviewPhotoUrl(exp.receiptUrl!)}
-                                className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1 whitespace-nowrap"
-                              >
-                                <ImageIcon className="w-3.5 h-3.5" />
-                                {exp.scanPageCount && exp.scanPageCount > 1
-                                  ? `ดูสแกน (${exp.scanPageCount} หน้า)`
-                                  : 'ดูใบเสร็จ'}
-                              </button>
-                            )}
-                            {exp.scanFileUrl && (
-                              <a
-                                href={exp.scanFileUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="text-[11px] font-semibold text-blue-700 hover:underline"
-                              >
-                                เปิดไฟล์สแกนต้นฉบับ
-                              </a>
-                            )}
-                            {exp.extraPhotoUrl && (
-                              <button
-                                type="button"
-                                onClick={() => setPreviewPhotoUrl(exp.extraPhotoUrl!)}
-                                className="btn btn-sm btn-link text-decoration-none p-0 text-[11px]"
-                              >
-                                + รูปหน้างาน
-                              </button>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-xs text-slate-400">ไม่มีรูป</span>
-                        )}
-                      </td>
+                              <td className="px-4 py-3 text-end font-mono-num">
+                                <div className="font-bold text-slate-900">
+                                  ฿{formatTHB(exp.netPaid)}
+                                </div>
+                                {(() => {
+                                  const vb = resolveExpenseVatBreakdown(exp);
+                                  if (vb.treatment === 'deductible') {
+                                    return (
+                                      <div className="text-[11px] text-emerald-700">
+                                        ฐาน ฿{formatTHB(vb.baseBeforeVat)} + VAT ฿
+                                        {formatTHB(vb.claimableVat)}
+                                      </div>
+                                    );
+                                  }
+                                  if (vb.treatment === 'non_deductible') {
+                                    return (
+                                      <div className="text-[11px] text-amber-800">
+                                        ฐาน ฿{formatTHB(vb.baseBeforeVat)} + VAT ต้องห้าม ฿
+                                        {formatTHB(vb.nonDeductibleVat)}
+                                      </div>
+                                    );
+                                  }
+                                  if (exp.whtAmount > 0) {
+                                    return (
+                                      <div className="text-[11px] text-slate-500">
+                                        ฐาน ฿{formatTHB(exp.amount)}
+                                      </div>
+                                    );
+                                  }
+                                  return null;
+                                })()}
+                              </td>
 
-                      <td className="px-4 py-3 text-center">
-                        <select
-                          aria-label="สถานะการเบิกคืนเงินสด"
-                          className={`form-select form-select-sm text-xs font-semibold border ${statusMeta.badgeCls}`}
-                          value={status}
-                          onChange={(e) =>
-                            handleStatusChange(exp, e.target.value as EmergencyCashStatus)
-                          }
-                        >
-                          <option value="pending_reimburse">รอตรวจสอบ / เบิกคืน</option>
-                          <option value="approved">อนุมัติจ่ายคืนแล้ว</option>
-                          <option value="reimbursed">คืนเงินสดเรียบร้อย</option>
-                        </select>
-                      </td>
+                              <td className="px-4 py-3 text-center">
+                                {photoCount > 0 || exp.scanFileUrl ? (
+                                  <div className="inline-flex flex-col gap-1 items-center">
+                                    {exp.receiptUrl && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setPreviewPhotoUrl(exp.receiptUrl!)}
+                                        className="btn btn-sm btn-outline-secondary inline-flex items-center gap-1 whitespace-nowrap"
+                                      >
+                                        <ImageIcon className="w-3.5 h-3.5" />
+                                        {exp.scanPageCount && exp.scanPageCount > 1
+                                          ? `ดูสแกน (${exp.scanPageCount} หน้า)`
+                                          : 'ดูใบเสร็จ'}
+                                      </button>
+                                    )}
+                                    {exp.scanFileUrl && (
+                                      <a
+                                        href={exp.scanFileUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="text-[11px] font-semibold text-blue-700 hover:underline"
+                                      >
+                                        เปิดไฟล์สแกนต้นฉบับ
+                                      </a>
+                                    )}
+                                    {exp.extraPhotoUrl && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setPreviewPhotoUrl(exp.extraPhotoUrl!)}
+                                        className="btn btn-sm btn-link text-decoration-none p-0 text-[11px]"
+                                      >
+                                        + รูปหน้างาน
+                                      </button>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span className="text-xs text-slate-400">ไม่มีรูป</span>
+                                )}
+                              </td>
 
-                      <td className="px-4 py-3 text-end">
-                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setVoucherExpense(exp)}
-                            className="btn btn-sm btn-outline-primary inline-flex items-center gap-1 whitespace-nowrap"
-                            title="พิมพ์ใบเบิกจ่ายเงินสดฉุกเฉิน A4"
-                          >
-                            <Printer className="w-3.5 h-3.5" />
-                            ใบเบิก A4
-                          </button>
+                              <td className="px-4 py-3 text-center">
+                                <select
+                                  aria-label="สถานะการเบิกคืนเงินสด"
+                                  className={`form-select form-select-sm text-xs font-semibold border ${statusMeta.badgeCls}`}
+                                  value={status}
+                                  onChange={(e) =>
+                                    handleStatusChange(exp, e.target.value as EmergencyCashStatus)
+                                  }
+                                >
+                                  <option value="pending_reimburse">รอตรวจสอบ / เบิกคืน</option>
+                                  <option value="approved">อนุมัติจ่ายคืนแล้ว</option>
+                                  <option value="reimbursed">คืนเงินสดเรียบร้อย</option>
+                                </select>
+                              </td>
 
-                          <button
-                            type="button"
-                            onClick={() =>
-                              sendEmergencyCashLineAlert(exp, company, {
-                                onOpenVoucherPrint: (target) => setVoucherExpense(target),
-                              })
-                            }
-                            className="btn btn-sm text-white inline-flex items-center gap-1 whitespace-nowrap"
-                            style={{ backgroundColor: '#06C755' }}
-                            title={`ส่งแจ้งเตือนไปที่ LINE ${oaId}`}
-                          >
-                            <MessageCircle className="w-3.5 h-3.5" />
-                            {exp.lineNotifiedAt ? 'ส่ง LINE ซ้ำ' : 'แจ้ง LINE'}
-                          </button>
+                              <td className="px-4 py-3 text-end">
+                                <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setVoucherExpense(exp)}
+                                    className="btn btn-sm btn-outline-primary inline-flex items-center gap-1 whitespace-nowrap"
+                                    title="พิมพ์ใบเบิกจ่ายเงินสดฉุกเฉิน A4"
+                                  >
+                                    <Printer className="w-3.5 h-3.5" />
+                                    ใบเบิก A4
+                                  </button>
 
-                          {status !== 'reimbursed' && (
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(exp)}
-                              className="btn btn-sm btn-light border"
-                              title="แก้ไขรายการ"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      sendEmergencyCashLineAlert(exp, company, {
+                                        onOpenVoucherPrint: (target) => setVoucherExpense(target),
+                                      })
+                                    }
+                                    className="btn btn-sm text-white inline-flex items-center gap-1 whitespace-nowrap"
+                                    style={{ backgroundColor: '#06C755' }}
+                                    title={`ส่งแจ้งเตือนไปที่ LINE ${oaId}`}
+                                  >
+                                    <MessageCircle className="w-3.5 h-3.5" />
+                                    {exp.lineNotifiedAt ? 'ส่ง LINE ซ้ำ' : 'แจ้ง LINE'}
+                                  </button>
 
-                          <button
-                            type="button"
-                            disabled={deletingExpenseId === exp.id}
-                            onClick={() => void handleDelete(exp)}
-                            aria-label={`ลบรายการ ${exp.emergencyVoucherNo || exp.id}`}
-                            className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
-                          >
-                            <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                            <span>{deletingExpenseId === exp.id ? 'กำลังลบ...' : 'ลบ'}</span>
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
+                                  {status !== 'reimbursed' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditModal(exp)}
+                                      className="btn btn-sm btn-light border"
+                                      title="แก้ไขรายการ"
+                                    >
+                                      <Edit3 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    disabled={deletingExpenseId === exp.id}
+                                    onClick={() => void handleDelete(exp)}
+                                    aria-label={`ลบรายการ ${exp.emergencyVoucherNo || exp.id}`}
+                                    className="btn btn-sm btn-outline-danger inline-flex items-center gap-1 whitespace-nowrap font-medium disabled:opacity-50"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                    <span>{deletingExpenseId === exp.id ? 'กำลังลบ...' : 'ลบ'}</span>
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </React.Fragment>
                   );
                 })
               )}
