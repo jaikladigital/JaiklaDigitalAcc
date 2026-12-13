@@ -16,10 +16,36 @@ import {
   getUtf8ByteLength,
   UrgentExpenseRequest,
   UrgentRequestStatus,
+  VatTreatment,
 } from '../types/accounting';
+import { getMonthYearFromDate } from './formatters';
+import { resolveExpenseVatBreakdown } from './vatCompliance';
+
+const NON_DEDUCTIBLE_TAG_REGEX = /\s*\[รวม\s*VAT\s*ต้องห้ามเป็นค่าใช้จ่าย\]/gi;
+
+export function stripNonDeductibleTag(desc?: string): string {
+  return (desc || '').replace(NON_DEDUCTIBLE_TAG_REGEX, '').trim();
+}
 
 export function normalizeUrgentVoucherKey(voucherNo?: string): string {
   return (voucherNo || '').trim().toUpperCase();
+}
+
+function getTimestampMillis(value: unknown): number {
+  if (!value) return 0;
+  if (value instanceof Timestamp) return value.toMillis();
+  const obj = value as { toMillis?: () => number; seconds?: number };
+  if (typeof obj.toMillis === 'function') {
+    try {
+      return obj.toMillis();
+    } catch {
+      return 0;
+    }
+  }
+  if (typeof obj.seconds === 'number' && Number.isFinite(obj.seconds)) {
+    return obj.seconds * 1000;
+  }
+  return 0;
 }
 
 export function findMatchedExpenseForUrgentRequest(
@@ -39,6 +65,25 @@ export function findMatchedExpenseForUrgentRequest(
 
   return expenses.find(
     (e) => normalizeUrgentVoucherKey(e.emergencyVoucherNo) === reqVoucher
+  );
+}
+
+export function findMatchedUrgentRequestForExpense(
+  exp: Pick<Expense, 'id' | 'emergencyVoucherNo'>,
+  urgentRequests: UrgentExpenseRequest[]
+): UrgentExpenseRequest | undefined {
+  if (!urgentRequests || urgentRequests.length === 0) return undefined;
+
+  const byLinkedId = urgentRequests.find(
+    (r) => (r.importedExpenseId || '').trim() === exp.id
+  );
+  if (byLinkedId) return byLinkedId;
+
+  const expVoucher = normalizeUrgentVoucherKey(exp.emergencyVoucherNo);
+  if (!expVoucher) return undefined;
+
+  return urgentRequests.find(
+    (r) => normalizeUrgentVoucherKey(r.voucherNo) === expVoucher
   );
 }
 
@@ -98,6 +143,111 @@ export interface ExpenseMathMismatchItem {
   diffAmount: number;
 }
 
+export interface FieldSyncDiff {
+  field:
+    | 'vendorName'
+    | 'vendorTaxId'
+    | 'payerName'
+    | 'payerType'
+    | 'paymentDate'
+    | 'description'
+    | 'netPaid';
+  labelTh: string;
+  urgentValue: string;
+  expenseValue: string;
+}
+
+export interface MatchedDataDriftItem {
+  request: UrgentExpenseRequest;
+  expense: Expense;
+  diffs: FieldSyncDiff[];
+  newerSide: 'urgent' | 'expense' | 'equal';
+}
+
+export function detectLinkedRecordDrift(
+  req: UrgentExpenseRequest,
+  exp: Expense
+): FieldSyncDiff[] {
+  const diffs: FieldSyncDiff[] = [];
+
+  const reqVendor = ((req.vendorName || '').trim() || (req.payerName || '').trim()).trim();
+  const expVendor = (exp.supplierName || '').trim();
+  if (reqVendor && expVendor && reqVendor !== expVendor) {
+    diffs.push({
+      field: 'vendorName',
+      labelTh: 'ชื่อร้านค้า / ผู้รับเงิน',
+      urgentValue: reqVendor,
+      expenseValue: expVendor,
+    });
+  }
+
+  const reqTax = (req.vendorTaxId || '').trim();
+  const expTax = (exp.supplierTaxId || '').trim();
+  if ((reqTax || expTax) && reqTax !== expTax) {
+    diffs.push({
+      field: 'vendorTaxId',
+      labelTh: 'เลขผู้เสียภาษีร้านค้า',
+      urgentValue: reqTax || '-',
+      expenseValue: expTax || '-',
+    });
+  }
+
+  const reqPayer = (req.payerName || '').trim();
+  const expPayer = (exp.payerName || '').trim();
+  if (reqPayer && expPayer && reqPayer !== expPayer) {
+    diffs.push({
+      field: 'payerName',
+      labelTh: 'ผู้ทำเรื่อง / ผู้สำรองจ่าย',
+      urgentValue: reqPayer,
+      expenseValue: expPayer,
+    });
+  }
+
+  if (exp.payerType && req.payerType && exp.payerType !== req.payerType) {
+    diffs.push({
+      field: 'payerType',
+      labelTh: 'ประเภทผู้สำรองจ่าย',
+      urgentValue: req.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน',
+      expenseValue: exp.payerType === 'supplier' ? 'ซัพพลายเยอร์' : 'พนักงาน',
+    });
+  }
+
+  const reqDate = (req.paymentDate || '').trim().slice(0, 10);
+  const expDate = (exp.paymentDate || '').trim().slice(0, 10);
+  if (reqDate && expDate && reqDate !== expDate) {
+    diffs.push({
+      field: 'paymentDate',
+      labelTh: 'วันที่จ่ายเงิน',
+      urgentValue: reqDate,
+      expenseValue: expDate,
+    });
+  }
+
+  const reqDesc = stripNonDeductibleTag(req.description);
+  const expDesc = stripNonDeductibleTag(exp.description);
+  if (reqDesc && expDesc && reqDesc !== expDesc) {
+    diffs.push({
+      field: 'description',
+      labelTh: 'รายละเอียดค่าใช้จ่าย',
+      urgentValue: reqDesc,
+      expenseValue: expDesc,
+    });
+  }
+
+  const reqNet = Number(req.netPaid) || 0;
+  const expNet = Number(exp.netPaid) || 0;
+  if (Math.abs(reqNet - expNet) > 0.05) {
+    diffs.push({
+      field: 'netPaid',
+      labelTh: 'ยอดจ่ายสุทธิ',
+      urgentValue: reqNet.toFixed(2),
+      expenseValue: expNet.toFixed(2),
+    });
+  }
+
+  return diffs;
+}
+
 export interface TwoWayReconciliationAudit {
   totalUrgentRequests: number;
   totalExpenses: number;
@@ -106,6 +256,8 @@ export interface TwoWayReconciliationAudit {
   matchedSynced: Array<{ request: UrgentExpenseRequest; expense: Expense }>;
   /** Urgent requests already present in `expenses`, but `urgent_requests.status` is still stale */
   matchedNeedsStatusSync: Array<{ request: UrgentExpenseRequest; expense: Expense }>;
+  /** Matched urgent/expense pairs whose content (e.g. vendor name, description, date, netPaid) differs */
+  matchedNeedsDataSync: MatchedDataDriftItem[];
   /** Urgent requests (`status !== 'rejected'`) missing in `expenses` */
   missingInExpenses: Array<{
     request: UrgentExpenseRequest;
@@ -119,7 +271,7 @@ export interface TwoWayReconciliationAudit {
   amountMismatchExpenses: ExpenseMathMismatchItem[];
   /** Emergency expenses in `expenses` created directly without an `urgent_requests` origin */
   directEmergencyExpenses: Expense[];
-  /** True if any mismatch, duplicate, stale status, or missing record exists */
+  /** True if any mismatch, drift, duplicate, stale status, or missing record exists */
   hasAttentionItems: boolean;
 }
 
@@ -134,6 +286,7 @@ export function auditUrgentAndExpenseConsistency(
 ): TwoWayReconciliationAudit {
   const matchedSynced: Array<{ request: UrgentExpenseRequest; expense: Expense }> = [];
   const matchedNeedsStatusSync: Array<{ request: UrgentExpenseRequest; expense: Expense }> = [];
+  const matchedNeedsDataSync: MatchedDataDriftItem[] = [];
   const missingInExpenses: Array<{
     request: UrgentExpenseRequest;
     isBrokenImportFlag: boolean;
@@ -163,6 +316,24 @@ export function auditUrgentAndExpenseConsistency(
         matchedNeedsStatusSync.push({ request: req, expense: matched });
       } else {
         matchedSynced.push({ request: req, expense: matched });
+      }
+
+      const diffs = detectLinkedRecordDrift(req, matched);
+      if (diffs.length > 0) {
+        const reqMs = getTimestampMillis(req.updatedAt) || getTimestampMillis(req.createdAt);
+        const expMs = getTimestampMillis(matched.updatedAt) || getTimestampMillis(matched.createdAt);
+        const newerSide: 'urgent' | 'expense' | 'equal' =
+          Math.abs(reqMs - expMs) <= 2000
+            ? 'equal'
+            : reqMs > expMs
+              ? 'urgent'
+              : 'expense';
+        matchedNeedsDataSync.push({
+          request: req,
+          expense: matched,
+          diffs,
+          newerSide,
+        });
       }
     } else {
       missingInExpenses.push({
@@ -220,6 +391,7 @@ export function auditUrgentAndExpenseConsistency(
 
   const hasAttentionItems =
     matchedNeedsStatusSync.length > 0 ||
+    matchedNeedsDataSync.length > 0 ||
     missingInExpenses.length > 0 ||
     duplicateVoucherGroups.length > 0 ||
     amountMismatchExpenses.length > 0;
@@ -230,6 +402,7 @@ export function auditUrgentAndExpenseConsistency(
     totalEmergencyExpenses: emergencyExpenses.length,
     matchedSynced,
     matchedNeedsStatusSync,
+    matchedNeedsDataSync,
     missingInExpenses,
     rejectedRequests,
     duplicateVoucherGroups,
@@ -237,6 +410,270 @@ export function auditUrgentAndExpenseConsistency(
     directEmergencyExpenses,
     hasAttentionItems,
   };
+}
+
+/**
+ * Builds a schema-compliant partial `expenses` update payload from an updated
+ * `urgent_requests` record while preserving the expense's cost-center mapping
+ * (`projectId`/`eventName`), WHT 50 Tawi status, and non-deductible VAT accounting split.
+ */
+export function buildExpensePatchFromUrgentRequest(
+  req: UrgentExpenseRequest,
+  existingExp?: Expense,
+  options?: { includePhotos?: boolean }
+): Record<string, unknown> {
+  const includePhotos = options?.includePhotos !== false;
+  const cleanSupplierName =
+    clampString(
+      (req.vendorName || '').trim() ||
+        (req.payerName || '').trim() ||
+        existingExp?.supplierName ||
+        'ไม่ระบุร้านค้า',
+      FIELD_LIMITS.companyName
+    ) || 'ไม่ระบุร้านค้า';
+  const cleanSupplierTaxId = clampString(req.vendorTaxId || '', FIELD_LIMITS.taxId);
+  const cleanPayerName = clampString(
+    (req.payerName || '').trim() || existingExp?.payerName || cleanSupplierName,
+    FIELD_LIMITS.companyName
+  );
+  const cleanPayerPhone = clampString(
+    (req.submitterPhone || '').trim() || existingExp?.payerPhone || '',
+    FIELD_LIMITS.phone
+  );
+  const cleanUrgencyReason = clampString(req.urgencyReason || '', 500);
+
+  const rawPaymentDate = clampString(req.paymentDate || existingExp?.paymentDate || '', 30);
+  const cleanPaymentDate =
+    rawPaymentDate.length >= 8 ? rawPaymentDate : new Date().toISOString().slice(0, 10);
+  const cleanMonthYear = getMonthYearFromDate(cleanPaymentDate);
+
+  const reqBase = Math.max(0, Number(req.amount) || 0);
+  const reqVatRate = Math.min(30, Math.max(0, Number(req.vatRate) || 0));
+  const reqVatAmt = Math.max(0, Number(req.vatAmount) || 0);
+  const reqWhtRate = Math.min(30, Math.max(0, Number(req.whtRate) || 0));
+  const reqWhtAmt = Math.max(0, Number(req.whtAmount) || 0);
+  const reqNet = Math.max(0, Number(req.netPaid) || 0);
+
+  const existingVb = existingExp ? resolveExpenseVatBreakdown(existingExp) : null;
+
+  // Determine effective VAT treatment: preserve existing non_deductible accounting split
+  // when netPaid matches and the user wasn't explicitly changing tax treatment.
+  let effectiveTreatment: VatTreatment;
+  if (
+    existingExp &&
+    existingVb?.treatment === 'non_deductible' &&
+    Math.abs((existingExp.netPaid || 0) - reqNet) <= 0.05 &&
+    req.vatTreatment !== 'deductible' &&
+    req.vatTreatment !== 'none'
+  ) {
+    effectiveTreatment = 'non_deductible';
+  } else if (
+    req.vatTreatment === 'deductible' ||
+    req.vatTreatment === 'non_deductible' ||
+    req.vatTreatment === 'none'
+  ) {
+    effectiveTreatment = req.vatTreatment;
+  } else if (existingVb) {
+    effectiveTreatment = existingVb.treatment;
+  } else {
+    effectiveTreatment = reqVatAmt > 0 || reqVatRate > 0 ? 'deductible' : 'none';
+  }
+
+  let finalAmount: number;
+  let finalVatRate: number;
+  let finalVatAmount: number;
+  let finalPreVatBase: number;
+  let finalNonDeductibleVat: number;
+  let finalNetPaid: number;
+
+  if (
+    effectiveTreatment === 'non_deductible' &&
+    existingExp &&
+    existingVb?.treatment === 'non_deductible' &&
+    Math.abs((existingExp.netPaid || 0) - reqNet) <= 0.05 &&
+    reqVatAmt === 0 &&
+    existingVb.nonDeductibleVat > 0
+  ) {
+    // Keep existing folded non-deductible breakdown intact when only metadata changed
+    finalPreVatBase = Number(existingVb.baseBeforeVat.toFixed(2));
+    finalNonDeductibleVat = Number(existingVb.nonDeductibleVat.toFixed(2));
+    finalAmount = Number((existingExp.amount || finalPreVatBase + finalNonDeductibleVat).toFixed(2));
+    finalVatRate = 0;
+    finalVatAmount = 0;
+    finalNetPaid = Math.max(0, Number((finalAmount - reqWhtAmt).toFixed(2)));
+  } else if (effectiveTreatment === 'non_deductible' && reqVatAmt > 0) {
+    finalPreVatBase = Number(reqBase.toFixed(2));
+    finalNonDeductibleVat = Number(reqVatAmt.toFixed(2));
+    finalAmount = Number((reqBase + reqVatAmt).toFixed(2));
+    finalVatRate = 0;
+    finalVatAmount = 0;
+    finalNetPaid = Math.max(0, Number((finalAmount - reqWhtAmt).toFixed(2)));
+  } else if (effectiveTreatment === 'deductible' && reqVatAmt > 0) {
+    finalPreVatBase = Number(reqBase.toFixed(2));
+    finalNonDeductibleVat = 0;
+    finalAmount = Number(reqBase.toFixed(2));
+    finalVatRate = reqVatRate;
+    finalVatAmount = Number(reqVatAmt.toFixed(2));
+    finalNetPaid = Math.max(0, Number((finalAmount + finalVatAmount - reqWhtAmt).toFixed(2)));
+  } else {
+    effectiveTreatment = 'none';
+    finalPreVatBase = Number(reqBase.toFixed(2));
+    finalNonDeductibleVat = 0;
+    finalAmount = Number(reqBase.toFixed(2));
+    finalVatRate = 0;
+    finalVatAmount = 0;
+    finalNetPaid = Math.max(0, Number((finalAmount - reqWhtAmt).toFixed(2)));
+  }
+
+  const baseCleanDesc =
+    stripNonDeductibleTag(req.description) ||
+    stripNonDeductibleTag(existingExp?.description) ||
+    'ค่าใช้จ่ายเบิกด่วน';
+  const finalDescription =
+    effectiveTreatment === 'non_deductible' && finalNonDeductibleVat > 0
+      ? clampString(
+          `${baseCleanDesc} [รวม VAT ต้องห้ามเป็นค่าใช้จ่าย]`,
+          FIELD_LIMITS.description
+        )
+      : clampString(baseCleanDesc, FIELD_LIMITS.description);
+
+  const patch: Record<string, unknown> = {
+    supplierName: cleanSupplierName,
+    supplierTaxId: cleanSupplierTaxId,
+    payerType: req.payerType === 'supplier' ? 'supplier' : 'employee',
+    payerName: cleanPayerName,
+    payerPhone: cleanPayerPhone,
+    description: finalDescription,
+    urgencyReason: cleanUrgencyReason,
+    paymentDate: cleanPaymentDate,
+    monthYear: cleanMonthYear,
+    amount: finalAmount,
+    vatRate: finalVatRate,
+    vatAmount: finalVatAmount,
+    vatTreatment: effectiveTreatment,
+    preVatBaseAmount: finalPreVatBase,
+    nonDeductibleVatAmount: finalNonDeductibleVat,
+    whtRate: reqWhtRate,
+    whtAmount: Number(reqWhtAmt.toFixed(2)),
+    netPaid: finalNetPaid,
+    updatedAt: serverTimestamp(),
+  };
+
+  if (includePhotos) {
+    const safeReceipt =
+      req.receiptUrl && req.receiptUrl.startsWith('data:image/')
+        ? getUtf8ByteLength(req.receiptUrl) <= 59500
+          ? req.receiptUrl
+          : undefined
+        : req.receiptUrl !== undefined
+          ? clampString(req.receiptUrl, 58000)
+          : undefined;
+    const safeExtra =
+      req.extraPhotoUrl && req.extraPhotoUrl.startsWith('data:image/')
+        ? getUtf8ByteLength(req.extraPhotoUrl) <= 59500
+          ? req.extraPhotoUrl
+          : undefined
+        : req.extraPhotoUrl !== undefined
+          ? clampString(req.extraPhotoUrl, 58000)
+          : undefined;
+
+    if (safeReceipt !== undefined) patch.receiptUrl = safeReceipt;
+    if (safeExtra !== undefined) patch.extraPhotoUrl = safeExtra;
+  }
+
+  return patch;
+}
+
+export async function syncUrgentRequestToExpense(
+  req: UrgentExpenseRequest,
+  existingExp: Expense,
+  options?: { includePhotos?: boolean }
+): Promise<void> {
+  const patch = buildExpensePatchFromUrgentRequest(req, existingExp, options);
+  await updateDoc(doc(db, 'expenses', existingExp.id), patch);
+}
+
+/**
+ * Builds a schema-compliant `urgent_requests` update patch from an updated `Expense`
+ * so edits in the accounting ledger stay synchronized back to the urgent request inbox.
+ */
+export function buildUrgentRequestPatchFromExpense(
+  exp: Expense,
+  existingReq: UrgentExpenseRequest
+): Omit<Partial<UrgentExpenseRequest>, 'createdAt' | 'updatedAt'> & {
+  status: UrgentRequestStatus;
+} {
+  const vb = resolveExpenseVatBreakdown(exp);
+  const vatAmtForUrgent =
+    vb.treatment === 'non_deductible'
+      ? Number(vb.nonDeductibleVat.toFixed(2))
+      : vb.treatment === 'deductible'
+        ? Number(vb.claimableVat.toFixed(2))
+        : 0;
+  const vatRateForUrgent =
+    vb.treatment === 'none' ? 0 : Math.min(30, Math.max(0, vb.effectiveVatRate));
+
+  const cleanDesc =
+    stripNonDeductibleTag(exp.description) ||
+    stripNonDeductibleTag(existingReq.description) ||
+    'ค่าใช้จ่ายเบิกด่วน';
+
+  const safeReceipt =
+    exp.receiptUrl && exp.receiptUrl.startsWith('data:image/')
+      ? getUtf8ByteLength(exp.receiptUrl) <= 59500
+        ? exp.receiptUrl
+        : existingReq.receiptUrl || ''
+      : clampString(exp.receiptUrl ?? existingReq.receiptUrl ?? '', 58000);
+  const safeExtra =
+    exp.extraPhotoUrl && exp.extraPhotoUrl.startsWith('data:image/')
+      ? getUtf8ByteLength(exp.extraPhotoUrl) <= 59500
+        ? exp.extraPhotoUrl
+        : existingReq.extraPhotoUrl || ''
+      : clampString(exp.extraPhotoUrl ?? existingReq.extraPhotoUrl ?? '', 58000);
+
+  return {
+    vendorName: clampString(exp.supplierName || existingReq.vendorName || '', FIELD_LIMITS.companyName),
+    vendorTaxId: clampString(exp.supplierTaxId ?? existingReq.vendorTaxId ?? '', FIELD_LIMITS.taxId),
+    payerType:
+      exp.payerType === 'supplier' || exp.payerType === 'employee'
+        ? exp.payerType
+        : existingReq.payerType || 'employee',
+    payerName:
+      clampString(exp.payerName || existingReq.payerName || exp.supplierName, FIELD_LIMITS.companyName) ||
+      existingReq.payerName,
+    submitterPhone: clampString(
+      (exp.payerPhone || '').trim() || existingReq.submitterPhone || '',
+      FIELD_LIMITS.phone
+    ),
+    description: clampString(cleanDesc, FIELD_LIMITS.description) || existingReq.description,
+    urgencyReason: clampString(
+      exp.urgencyReason !== undefined ? exp.urgencyReason : existingReq.urgencyReason || '',
+      500
+    ),
+    paymentDate:
+      clampString(exp.paymentDate, 30).length >= 8
+        ? clampString(exp.paymentDate, 30)
+        : existingReq.paymentDate,
+    amount: Math.min(50000000, Math.max(0, Number(vb.baseBeforeVat.toFixed(2)))),
+    vatRate: vatRateForUrgent,
+    vatAmount: vatAmtForUrgent,
+    vatTreatment: vb.treatment,
+    whtRate: Math.min(30, Math.max(0, Number(exp.whtRate) || 0)),
+    whtAmount: Math.max(0, Number(exp.whtAmount) || 0),
+    netPaid: Math.min(50000000, Math.max(0, Number(exp.netPaid) || 0)),
+    receiptUrl: safeReceipt,
+    extraPhotoUrl: safeExtra,
+    status: 'imported',
+    importedExpenseId: exp.id,
+  };
+}
+
+export async function syncExpenseToUrgentRequest(
+  exp: Expense,
+  existingReq: UrgentExpenseRequest
+): Promise<void> {
+  const patch = buildUrgentRequestPatchFromExpense(exp, existingReq);
+  await safeUpdateUrgentRequestDoc(existingReq.id, existingReq, patch);
 }
 
 function coerceTimestamp(value: unknown): Timestamp | undefined {

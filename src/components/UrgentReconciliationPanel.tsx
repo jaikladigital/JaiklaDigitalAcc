@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import {
   AlertTriangle,
+  ArrowRightLeft,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -30,7 +31,10 @@ import {
 import { formatFriendlyAccountingError } from '../utils/thaiErrorMessages';
 import {
   auditUrgentAndExpenseConsistency,
+  MatchedDataDriftItem,
   safeUpdateUrgentRequestDoc,
+  syncExpenseToUrgentRequest,
+  syncUrgentRequestToExpense,
 } from '../utils/urgentReconciliation';
 import { toastError, toastSuccess } from '../utils/swal';
 
@@ -77,6 +81,8 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
 
   const [expanded, setExpanded] = useState<boolean>(audit.hasAttentionItems);
   const [syncingAll, setSyncingAll] = useState(false);
+  const [syncingDriftAll, setSyncingDriftAll] = useState(false);
+  const [syncingDriftId, setSyncingDriftId] = useState<string | null>(null);
   const [compressingImages, setCompressingImages] = useState(false);
   const [compressProgress, setCompressProgress] = useState<{ done: number; total: number } | null>(
     null
@@ -207,8 +213,90 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
     }
   };
 
+  const handleSyncSingleDrift = async (
+    item: MatchedDataDriftItem,
+    direction: 'from_urgent' | 'from_expense'
+  ) => {
+    if (syncingDriftId || syncingDriftAll) return;
+    setSyncingDriftId(item.request.id);
+    try {
+      if (direction === 'from_urgent') {
+        await syncUrgentRequestToExpense(item.request, item.expense, { includePhotos: false });
+        toastSuccess(
+          `อัปเดตฝั่งรายจ่ายของ ${item.request.voucherNo} เรียบร้อย`,
+          'ข้อมูลฝั่งค่าใช้จ่ายตรงกับคำขอเบิกด่วนล่าสุดแล้ว'
+        );
+      } else {
+        await syncExpenseToUrgentRequest(item.expense, item.request);
+        toastSuccess(
+          `อัปเดตคำขอเบิกด่วน ${item.request.voucherNo} เรียบร้อย`,
+          'ข้อมูลฝั่งคำขอเบิกด่วนตรงกับฝั่งบัญชีรายจ่ายแล้ว'
+        );
+      }
+    } catch (err) {
+      const targetPath =
+        direction === 'from_urgent'
+          ? `expenses/${item.expense.id}`
+          : `urgent_requests/${item.request.id}`;
+      logFirestoreError(err, OperationType.UPDATE, targetPath);
+      const friendly = formatFriendlyAccountingError(err, {
+        actionLabel: 'ซิงก์ข้อมูลทั้ง 2 ฝั่งให้ตรงกัน',
+        targetCollection: direction === 'from_urgent' ? 'expenses' : 'urgent_requests',
+      });
+      toastError(friendly.title, friendly.message);
+    } finally {
+      setSyncingDriftId(null);
+    }
+  };
+
+  const handleSyncAllDataDrifts = async (direction: 'from_urgent' | 'from_expense') => {
+    if (syncingDriftAll || audit.matchedNeedsDataSync.length === 0) return;
+    setSyncingDriftAll(true);
+    let successCount = 0;
+    let lastErr: unknown = null;
+
+    for (const item of audit.matchedNeedsDataSync) {
+      try {
+        if (direction === 'from_urgent') {
+          await syncUrgentRequestToExpense(item.request, item.expense, { includePhotos: false });
+        } else {
+          await syncExpenseToUrgentRequest(item.expense, item.request);
+        }
+        successCount += 1;
+      } catch (err) {
+        lastErr = err;
+        logFirestoreError(
+          err,
+          OperationType.UPDATE,
+          direction === 'from_urgent'
+            ? `expenses/${item.expense.id}`
+            : `urgent_requests/${item.request.id}`
+        );
+      }
+    }
+
+    setSyncingDriftAll(false);
+    if (successCount > 0) {
+      toastSuccess(
+        `อัปเดตข้อมูลให้ตรงกันแล้ว ${successCount} รายการ`,
+        direction === 'from_urgent'
+          ? 'ปรับชื่อร้านค้าและรายละเอียดฝั่งบัญชีรายจ่ายให้ตรงกับรายการเบิกค่าใช้จ่ายล่าสุดเรียบร้อย'
+          : 'ปรับข้อมูลฝั่งคำขอเบิกด่วนให้ตรงกับฝั่งบัญชีรายจ่ายเรียบร้อย'
+      );
+    }
+    if (lastErr && successCount < audit.matchedNeedsDataSync.length) {
+      const friendly = formatFriendlyAccountingError(lastErr, {
+        actionLabel: 'ซิงก์ข้อมูลระหว่าง 2 ฝั่ง',
+        targetCollection: direction === 'from_urgent' ? 'expenses' : 'urgent_requests',
+      });
+      toastError(friendly.title, friendly.message);
+    }
+  };
+
   const anomalyCount =
     audit.duplicateVoucherGroups.length + audit.amountMismatchExpenses.length;
+  const pendingSyncTotal =
+    audit.matchedNeedsStatusSync.length + audit.matchedNeedsDataSync.length;
 
   return (
     <div className="figma-card border border-slate-200 bg-white overflow-hidden">
@@ -223,7 +311,9 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
             {audit.hasAttentionItems ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-bold">
                 <AlertTriangle className="w-3 h-3" />
-                พบรายการที่ต้องตรวจสอบ
+                {audit.matchedNeedsDataSync.length > 0
+                  ? `พบข้อมูลต่างกัน ${audit.matchedNeedsDataSync.length} รายการ`
+                  : 'พบรายการที่ต้องตรวจสอบ'}
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 border border-emerald-300 text-emerald-900 text-[11px] font-bold">
@@ -233,11 +323,24 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
             )}
           </div>
           <p className="text-xs text-slate-600 m-0 mt-1 thai-prose">
-            เทียบยอดคำขอภายนอกทั้งหมด ({audit.totalUrgentRequests} รายการ) กับฐานข้อมูลรายจ่ายบัญชี ({audit.totalExpenses} รายการ) เพื่อกันรายการตกหล่นหรือซ้ำซ้อน
+            เทียบข้อมูลคำขอภายนอก ({audit.totalUrgentRequests} รายการ) กับฐานข้อมูลรายจ่ายบัญชี ({audit.totalExpenses} รายการ) ทั้งรหัสเอกสาร ชื่อร้านค้า วันที่ รายละเอียด และยอดเงิน
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {audit.matchedNeedsDataSync.length > 0 && (
+            <button
+              type="button"
+              disabled={syncingDriftAll}
+              onClick={() => void handleSyncAllDataDrifts('from_urgent')}
+              className="btn btn-sm btn-primary inline-flex items-center gap-1.5 text-xs fw-semibold"
+            >
+              <ArrowRightLeft className={`w-3.5 h-3.5 ${syncingDriftAll ? 'animate-spin' : ''}`} />
+              {syncingDriftAll
+                ? 'กำลังอัปเดตให้ตรงกัน...'
+                : `อัปเดตฝั่งรายจ่ายตามคำขอเบิก (${audit.matchedNeedsDataSync.length})`}
+            </button>
+          )}
           {oversizedImages.length > 0 && (
             <button
               type="button"
@@ -284,6 +387,46 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
         </div>
       </div>
 
+      {/* Data Drift Alert Strip (Immediate visibility when vendor/details differ between both sides) */}
+      {audit.matchedNeedsDataSync.length > 0 && (
+        <div className="px-3.5 sm:px-4 py-2.5 bg-indigo-50/80 border-t border-indigo-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div className="flex items-start sm:items-center gap-2 text-indigo-950">
+            <ArrowRightLeft className="w-4 h-4 text-indigo-700 shrink-0 mt-0.5 sm:mt-0" />
+            <span>
+              พบข้อมูลไม่ตรงกันระหว่าง <strong>คำขอเบิกด่วน</strong> กับ <strong>ฝั่งบัญชีรายจ่าย</strong>{' '}
+              จำนวน <strong className="font-mono-num">{audit.matchedNeedsDataSync.length} รายการ</strong> (เช่น{' '}
+              {audit.matchedNeedsDataSync
+                .slice(0, 2)
+                .map((d) =>
+                  d.diffs[0]
+                    ? `${d.diffs[0].labelTh}: “${d.diffs[0].urgentValue}” ≠ “${d.diffs[0].expenseValue}”`
+                    : d.request.voucherNo
+                )
+                .join(' · ')}
+              )
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={syncingDriftAll}
+              onClick={() => void handleSyncAllDataDrifts('from_urgent')}
+              className="btn btn-sm btn-primary text-[11px] py-1 px-2.5 inline-flex items-center gap-1 fw-semibold whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3 h-3 ${syncingDriftAll ? 'animate-spin' : ''}`} />
+              {syncingDriftAll ? 'กำลังซิงก์...' : 'อัปเดตฝั่งรายจ่ายให้ตรงกันทันที'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setExpanded(true)}
+              className="btn btn-sm btn-outline-secondary text-[11px] py-1 px-2 bg-white whitespace-nowrap"
+            >
+              ดูจุดที่ต่างกัน
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Oversized database image alert strip */}
       {oversizedImages.length > 0 && (
         <div className="px-3.5 sm:px-4 py-2.5 bg-emerald-50/70 border-t border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
@@ -315,7 +458,7 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
         <div className="p-2.5 rounded-lg border border-emerald-200 bg-emerald-50/50">
           <div className="text-emerald-900 font-semibold">ลงบัญชีและตรงกันแล้ว</div>
           <div className="text-lg font-bold font-mono-num text-emerald-700 mt-0.5">
-            {audit.matchedSynced.length} รายการ
+            {Math.max(0, audit.matchedSynced.length - audit.matchedNeedsDataSync.length)} รายการ
           </div>
           <div className="text-[11px] text-slate-600">
             + บันทึกตรงในบัญชี {audit.directEmergencyExpenses.length} รายการ
@@ -342,20 +485,23 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
 
         <div
           className={`p-2.5 rounded-lg border ${
-            audit.matchedNeedsStatusSync.length > 0
-              ? 'border-blue-300 bg-blue-50/70'
+            pendingSyncTotal > 0
+              ? 'border-indigo-300 bg-indigo-50/70'
               : 'border-slate-200 bg-slate-50/50'
           }`}
         >
-          <div className="text-slate-800 font-semibold">ลงบัญชีแล้ว (สถานะค้างซิงก์)</div>
+          <div className="text-slate-800 font-semibold">ข้อมูล / สถานะรอซิงก์ 2 ฝั่ง</div>
           <div
             className={`text-lg font-bold font-mono-num mt-0.5 ${
-              audit.matchedNeedsStatusSync.length > 0 ? 'text-blue-700' : 'text-slate-700'
+              pendingSyncTotal > 0 ? 'text-indigo-700' : 'text-slate-700'
             }`}
           >
-            {audit.matchedNeedsStatusSync.length} รายการ
+            {pendingSyncTotal} รายการ
           </div>
-          <div className="text-[11px] text-slate-600">มีในฝั่งรายจ่ายแล้ว รอปรับป้ายสถานะ</div>
+          <div className="text-[11px] text-slate-600">
+            ข้อมูลต่างกัน {audit.matchedNeedsDataSync.length} · สถานะค้าง{' '}
+            {audit.matchedNeedsStatusSync.length}
+          </div>
         </div>
 
         <div
@@ -382,6 +528,112 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
       {/* Expanded Two-Way Audit Details */}
       {expanded && (
         <div className="px-3.5 sm:px-4 pb-4 space-y-3 border-t border-slate-100 pt-3 text-xs">
+          {/* 0. Content / Vendor drift between urgent_requests and expenses */}
+          {audit.matchedNeedsDataSync.length > 0 && (
+            <div className="p-3 rounded-xl border border-indigo-300 bg-indigo-50/60 space-y-2.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="font-bold text-indigo-950 flex items-center gap-1.5">
+                  <ArrowRightLeft className="w-4 h-4 text-indigo-700 shrink-0" />
+                  พบข้อมูลระหว่างคำขอเบิกด่วนและฝั่งบัญชีรายจ่ายไม่ตรงกัน ({audit.matchedNeedsDataSync.length} รายการ)
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={syncingDriftAll}
+                    onClick={() => void handleSyncAllDataDrifts('from_urgent')}
+                    className="btn btn-sm btn-primary text-[11px] py-1 px-2.5 inline-flex items-center gap-1 fw-semibold"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${syncingDriftAll ? 'animate-spin' : ''}`} />
+                    ยึดคำขอเบิก → อัปเดตฝั่งรายจ่ายทั้งหมด
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncingDriftAll}
+                    onClick={() => void handleSyncAllDataDrifts('from_expense')}
+                    className="btn btn-sm btn-outline-primary text-[11px] py-1 px-2.5 bg-white inline-flex items-center gap-1"
+                  >
+                    ยึดฝั่งรายจ่าย → อัปเดตคำขอเบิกทั้งหมด
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                {audit.matchedNeedsDataSync.map((item) => {
+                  const busy = syncingDriftId === item.request.id || syncingDriftAll;
+                  return (
+                    <div
+                      key={item.request.id}
+                      className="p-2.5 rounded-lg bg-white border border-indigo-200 space-y-2"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono-num font-bold text-rose-700">
+                            {item.request.voucherNo}
+                          </span>
+                          <span className="text-slate-500 font-mono-num">
+                            ({formatShortDate(item.request.paymentDate)})
+                          </span>
+                          <span className="font-bold font-mono-num text-slate-900">
+                            ฿{formatTHB(item.request.netPaid)}
+                          </span>
+                          {item.newerSide === 'urgent' && (
+                            <span className="text-[10.5px] font-semibold text-indigo-800">
+                              · ฝั่งคำขอเบิกถูกแก้ไขล่าสุด
+                            </span>
+                          )}
+                          {item.newerSide === 'expense' && (
+                            <span className="text-[10.5px] font-semibold text-emerald-800">
+                              · ฝั่งบัญชีรายจ่ายถูกแก้ไขล่าสุด
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleSyncSingleDrift(item, 'from_urgent')}
+                            className="btn btn-sm btn-primary text-[11px] py-0.5 px-2 fw-semibold whitespace-nowrap"
+                          >
+                            {busy ? 'กำลังซิงก์...' : 'อัปเดตฝั่งรายจ่ายตามคำขอเบิก'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleSyncSingleDrift(item, 'from_expense')}
+                            className="btn btn-sm btn-outline-secondary text-[11px] py-0.5 px-2 bg-white whitespace-nowrap"
+                          >
+                            อัปเดตคำขอตามฝั่งรายจ่าย
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="divide-y divide-slate-100 text-[11.5px]">
+                        {item.diffs.map((d) => (
+                          <div
+                            key={d.field}
+                            className="py-1 grid grid-cols-1 sm:grid-cols-12 gap-1 items-baseline"
+                          >
+                            <div className="sm:col-span-3 font-semibold text-slate-700">
+                              {d.labelTh}:
+                            </div>
+                            <div className="sm:col-span-4 text-indigo-900">
+                              <span className="text-slate-500">คำขอเบิก: </span>
+                              <strong>{d.urgentValue}</strong>
+                            </div>
+                            <div className="sm:col-span-5 text-amber-900">
+                              <span className="text-slate-500">ฝั่งรายจ่าย: </span>
+                              <strong>{d.expenseValue}</strong>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* 1. Missing in expenses (ตกหล่นยังไม่ลงบัญชี) */}
           {audit.missingInExpenses.length > 0 && (
             <div className="p-3 rounded-xl border border-amber-300 bg-amber-50/60 space-y-2">
@@ -554,7 +806,7 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
             <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50/60 text-emerald-900 flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
               <span>
-                ตรวจสอบทั้ง 2 ฝั่งแล้ว ไม่พบรายการตกหล่น ไม่พบเอกสารซ้ำซ้อน และยอดคำนวณในฐานข้อมูลถูกต้องครบถ้วน
+                ตรวจสอบทั้ง 2 ฝั่งแล้ว ชื่อร้านค้า รายละเอียด วันที่ ยอดเงิน และสถานะในฐานข้อมูลตรงกันครบถ้วน
               </span>
             </div>
           )}

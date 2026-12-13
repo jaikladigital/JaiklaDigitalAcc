@@ -78,7 +78,11 @@ import {
   formatFriendlyAccountingError,
   validateExpensePayloadForRules,
 } from '../utils/thaiErrorMessages';
-import { safeUpdateUrgentRequestDoc } from '../utils/urgentReconciliation';
+import {
+  findMatchedUrgentRequestForExpense,
+  safeUpdateUrgentRequestDoc,
+  syncExpenseToUrgentRequest,
+} from '../utils/urgentReconciliation';
 import { Wht50TawiModal } from '../components/Wht50TawiModal';
 import { EmergencyCashVoucherModal } from '../components/EmergencyCashVoucherModal';
 import {
@@ -926,9 +930,34 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         }
       }
 
+      let syncedUrgentBack = false;
+      const isAdminUser = Boolean(
+        auth.currentUser?.email === 'jaikladigital@gmail.com' && auth.currentUser?.emailVerified
+      );
+      if (editingExpense && isAdminUser && urgentRequests.length > 0) {
+        const updatedExpenseSnapshot: Expense = {
+          ...editingExpense,
+          ...payload,
+        } as Expense;
+        const linkedUrgent = findMatchedUrgentRequestForExpense(
+          updatedExpenseSnapshot,
+          urgentRequests
+        );
+        if (linkedUrgent) {
+          try {
+            await syncExpenseToUrgentRequest(updatedExpenseSnapshot, linkedUrgent);
+            syncedUrgentBack = true;
+          } catch (syncErr) {
+            logFirestoreError(syncErr, OperationType.UPDATE, `urgent_requests/${linkedUrgent.id}`);
+          }
+        }
+      }
+
       toastSuccess(
         editingExpense
-          ? 'อัปเดตรายการรายจ่ายและยอด VAT เรียบร้อย'
+          ? syncedUrgentBack
+            ? 'อัปเดตรายจ่ายและซิงก์ข้อมูลคำขอเบิกด่วนให้ตรงกันเรียบร้อย'
+            : 'อัปเดตรายการรายจ่ายและยอด VAT เรียบร้อย'
           : 'บันทึกรายจ่ายเข้าโปรเจกต์เรียบร้อย'
       );
       rememberVendorEntry({

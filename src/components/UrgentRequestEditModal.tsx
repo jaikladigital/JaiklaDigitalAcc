@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { doc, updateDoc } from 'firebase/firestore';
 import {
   AlertCircle,
   ArrowRightCircle,
@@ -52,10 +52,12 @@ import {
   scanReceiptFromDataUrlOrImage,
 } from '../utils/receiptOcrClient';
 import {
+  buildExpensePatchFromUrgentRequest,
   findMatchedExpenseForUrgentRequest,
   getEffectiveUrgentRequestStatus,
   hasBrokenExpenseLink,
   safeUpdateUrgentRequestDoc,
+  syncUrgentRequestToExpense,
 } from '../utils/urgentReconciliation';
 import { formatFriendlyAccountingError } from '../utils/thaiErrorMessages';
 import { buildVendorCatalog, rememberVendorEntry } from '../utils/vendorMemory';
@@ -146,7 +148,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
   const [ocrScanning, setOcrScanning] = useState(false);
   const [lastOcrData, setLastOcrData] = useState<ReceiptOcrData | null>(null);
   const [ocrMessage, setOcrMessage] = useState<string>('');
-  const [syncPhotosToImported, setSyncPhotosToImported] = useState<boolean>(true);
+  const [syncDataToImported, setSyncDataToImported] = useState<boolean>(true);
 
   const [amountMode, setAmountMode] = useState<'before_vat' | 'gross_total'>('before_vat');
   const [amountInput, setAmountInput] = useState<string>(
@@ -160,6 +162,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
   );
   const [vatTreatment, setVatTreatment] = useState<VatTreatment>(
     request.vatTreatment ||
+      matchedExpense?.vatTreatment ||
       ((Number(request.vatAmount) || 0) > 0 || (Number(request.vatRate) || 0) > 0
         ? 'deductible'
         : 'none')
@@ -460,23 +463,6 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
           : {}),
       });
 
-      if (isAlreadyImported && linkedExpenseId && syncPhotosToImported) {
-        try {
-          await updateDoc(doc(db, 'expenses', linkedExpenseId), {
-            receiptUrl: safeReceiptUrl,
-            extraPhotoUrl: safeExtraPhotoUrl,
-            updatedAt: serverTimestamp(),
-          });
-        } catch {
-          // Ignore sync failure if linked expense was removed or already locked
-        }
-      }
-
-      rememberVendorEntry({
-        name: cleanVendorName,
-        taxId: cleanVendorTaxId,
-      });
-
       const updatedRequest: UrgentExpenseRequest = {
         ...request,
         payerType,
@@ -504,6 +490,36 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
         ...(linkedExpenseId ? { importedExpenseId: linkedExpenseId } : {}),
       };
 
+      let syncedToExpense = false;
+      let syncWarningMessage = '';
+      if (isAlreadyImported && linkedExpenseId && syncDataToImported) {
+        try {
+          if (matchedExpense) {
+            await syncUrgentRequestToExpense(updatedRequest, matchedExpense, {
+              includePhotos: true,
+            });
+          } else {
+            const fallbackPatch = buildExpensePatchFromUrgentRequest(updatedRequest, undefined, {
+              includePhotos: true,
+            });
+            await updateDoc(doc(db, 'expenses', linkedExpenseId), fallbackPatch);
+          }
+          syncedToExpense = true;
+        } catch (syncErr) {
+          logFirestoreError(syncErr, OperationType.UPDATE, `expenses/${linkedExpenseId}`);
+          const friendlySync = formatFriendlyAccountingError(syncErr, {
+            actionLabel: 'ซิงก์ข้อมูลไปยังบัญชีรายจ่าย',
+            targetCollection: 'expenses',
+          });
+          syncWarningMessage = friendlySync.message;
+        }
+      }
+
+      rememberVendorEntry({
+        name: cleanVendorName,
+        taxId: cleanVendorTaxId,
+      });
+
       if (andProceedImport && !isAlreadyImported && onSavedAndProceedImport) {
         toastSuccess(
           `บันทึกการแก้ไขคำขอ ${request.voucherNo} แล้ว`,
@@ -512,7 +528,18 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
         onClose();
         onSavedAndProceedImport(updatedRequest);
       } else {
-        toastSuccess(`อัปเดตข้อมูลคำขอ ${request.voucherNo} เรียบร้อย`);
+        if (syncWarningMessage) {
+          toastError(
+            `อัปเดตคำขอ ${request.voucherNo} แล้ว แต่ยังซิงก์ไปฝั่งรายจ่ายไม่สำเร็จ`,
+            syncWarningMessage
+          );
+        } else {
+          toastSuccess(
+            syncedToExpense
+              ? `อัปเดตคำขอ ${request.voucherNo} และซิงก์ข้อมูลไปฝั่งรายจ่ายเรียบร้อย`
+              : `อัปเดตข้อมูลคำขอ ${request.voucherNo} เรียบร้อย`
+          );
+        }
         if (onSaved) onSaved(updatedRequest);
         onClose();
       }
@@ -755,7 +782,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                     <div className="flex items-start gap-1.5">
                       <AlertCircle className="w-3.5 h-3.5 text-blue-700 shrink-0 mt-0.5" />
                       <span>
-                        คำขอนี้ถูกนำเข้าเป็นรายการบัญชีแล้ว การแก้ไขตรงนี้จะปรับข้อมูลในกล่องคำขอภายนอกและซิงก์สถานะเป็น &ldquo;นำเข้าบัญชีแล้ว&rdquo;
+                        คำขอนี้ถูกนำเข้าเป็นรายการบัญชีแล้ว เมื่อกดบันทึก ระบบจะอัปเดตข้อมูลล่าสุดให้ตรงกันทั้ง 2 ฝั่ง (คำขอเบิกด่วน ↔ บัญชีรายจ่าย) โดยอัตโนมัติ
                       </span>
                     </div>
                     {linkedExpenseId && (
@@ -763,10 +790,10 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                         <input
                           type="checkbox"
                           className="form-check-input mt-0"
-                          checked={syncPhotosToImported}
-                          onChange={(e) => setSyncPhotosToImported(e.target.checked)}
+                          checked={syncDataToImported}
+                          onChange={(e) => setSyncDataToImported(e.target.checked)}
                         />
-                        <span>ซิงก์รูปหลักฐานใหม่ไปยังรายการบัญชีที่นำเข้าแล้วด้วย</span>
+                        <span>อัปเดตชื่อร้านค้า รายละเอียด วันที่ ยอดเงิน และรูปหลักฐานไปฝั่งบัญชีรายจ่ายทันที</span>
                       </label>
                     )}
                   </div>

@@ -113,9 +113,11 @@ import {
 } from '../utils/thaiErrorMessages';
 import {
   findMatchedExpenseForUrgentRequest,
+  findMatchedUrgentRequestForExpense,
   getEffectiveUrgentRequestStatus,
   hasBrokenExpenseLink,
   safeUpdateUrgentRequestDoc,
+  syncExpenseToUrgentRequest,
 } from '../utils/urgentReconciliation';
 import {
   buildVendorCatalog,
@@ -1202,9 +1204,24 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         }
       }
 
+      let syncedUrgentBack = false;
+      if (editingExpense && isEmailAdmin) {
+        const linkedUrgent = findMatchedUrgentRequestForExpense(savedExpense, urgentRequests);
+        if (linkedUrgent) {
+          try {
+            await syncExpenseToUrgentRequest(savedExpense, linkedUrgent);
+            syncedUrgentBack = true;
+          } catch (syncErr) {
+            logFirestoreError(syncErr, OperationType.UPDATE, `urgent_requests/${linkedUrgent.id}`);
+          }
+        }
+      }
+
       toastSuccess(
         editingExpense
-          ? `อัปเดตใบเบิกเงินสดฉุกเฉิน ${voucherNo} เรียบร้อย`
+          ? syncedUrgentBack
+            ? `อัปเดตใบเบิก ${voucherNo} และซิงก์ข้อมูลคำขอเบิกด่วนให้ตรงกันเรียบร้อย`
+            : `อัปเดตใบเบิกเงินสดฉุกเฉิน ${voucherNo} เรียบร้อย`
           : `บันทึกเอกสาร ${voucherNo} เข้าสู่ระบบแล้ว`
       );
 
@@ -2430,11 +2447,12 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                               {exp.lineNotifiedAt ? 'LINE ซ้ำ' : 'แจ้ง LINE'}
                             </button>
                             <div className="ms-auto flex items-center gap-1.5">
-                              {status !== 'reimbursed' && (
+                              {(status !== 'reimbursed' || isEmailAdmin) && (
                                 <button
                                   type="button"
                                   onClick={() => openEditModal(exp)}
                                   className="btn btn-sm btn-light border"
+                                  title="แก้ไขรายการ"
                                 >
                                   <Edit3 className="w-3.5 h-3.5" />
                                 </button>
@@ -2707,7 +2725,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                                     {exp.lineNotifiedAt ? 'ส่ง LINE ซ้ำ' : 'แจ้ง LINE'}
                                   </button>
 
-                                  {status !== 'reimbursed' && (
+                                  {(status !== 'reimbursed' || isEmailAdmin) && (
                                     <button
                                       type="button"
                                       onClick={() => openEditModal(exp)}
