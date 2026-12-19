@@ -167,6 +167,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
         ? 'deductible'
         : 'none')
   );
+  const [vatManuallyTouched, setVatManuallyTouched] = useState<boolean>(false);
   const [whtRate, setWhtRate] = useState<number>(
     Math.min(30, Math.max(0, Number(request.whtRate) || 0))
   );
@@ -254,6 +255,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
     if (data.vatRate > 0 && (overwriteExisting || vatRate <= 0)) {
       setVatRate(data.vatRate);
       if (vatTreatment === 'none') setVatTreatment('deductible');
+      setVatManuallyTouched(true);
     }
     if (data.whtRate > 0 && (overwriteExisting || whtRate <= 0)) {
       setWhtRate(data.whtRate);
@@ -497,10 +499,12 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
           if (matchedExpense) {
             await syncUrgentRequestToExpense(updatedRequest, matchedExpense, {
               includePhotos: true,
+              preserveExistingNonDeductibleVat: !vatManuallyTouched,
             });
           } else {
             const fallbackPatch = buildExpensePatchFromUrgentRequest(updatedRequest, undefined, {
               includePhotos: true,
+              preserveExistingNonDeductibleVat: !vatManuallyTouched,
             });
             await updateDoc(doc(db, 'expenses', linkedExpenseId), fallbackPatch);
           }
@@ -1115,6 +1119,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                       onChange={(e) => {
                         const nextRate = Math.min(30, Math.max(0, Number(e.target.value) || 0));
                         setVatRate(nextRate);
+                        setVatManuallyTouched(true);
                         if (nextRate <= 0) setVatTreatment('none');
                         else if (vatTreatment === 'none') setVatTreatment('deductible');
                       }}
@@ -1142,6 +1147,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                     onClick={() => {
                       setVatTreatment('none');
                       setVatRate(0);
+                      setVatManuallyTouched(true);
                     }}
                     className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer text-left ${
                       vatTreatment === 'none' || vatRate <= 0
@@ -1155,6 +1161,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                     type="button"
                     onClick={() => {
                       setVatTreatment('deductible');
+                      setVatManuallyTouched(true);
                       if (vatRate <= 0) setVatRate(7);
                     }}
                     className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer text-left ${
@@ -1169,6 +1176,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                     type="button"
                     onClick={() => {
                       setVatTreatment('non_deductible');
+                      setVatManuallyTouched(true);
                       if (vatRate <= 0) setVatRate(7);
                     }}
                     className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer text-left ${
@@ -1187,6 +1195,7 @@ export const UrgentRequestEditModal: React.FC<UrgentRequestEditModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
+                          setVatManuallyTouched(true);
                           if (vatRate === 7) {
                             setVatRate(0);
                             setVatTreatment('none');

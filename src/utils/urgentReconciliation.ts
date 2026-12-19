@@ -420,9 +420,10 @@ export function auditUrgentAndExpenseConsistency(
 export function buildExpensePatchFromUrgentRequest(
   req: UrgentExpenseRequest,
   existingExp?: Expense,
-  options?: { includePhotos?: boolean }
+  options?: { includePhotos?: boolean; preserveExistingNonDeductibleVat?: boolean }
 ): Record<string, unknown> {
   const includePhotos = options?.includePhotos !== false;
+  const preserveNonDeductible = options?.preserveExistingNonDeductibleVat !== false;
   const cleanSupplierName =
     clampString(
       (req.vendorName || '').trim() ||
@@ -455,17 +456,20 @@ export function buildExpensePatchFromUrgentRequest(
   const reqNet = Math.max(0, Number(req.netPaid) || 0);
 
   const existingVb = existingExp ? resolveExpenseVatBreakdown(existingExp) : null;
+  const canPreserveLegacyNonDeductible = Boolean(
+    preserveNonDeductible &&
+      existingExp &&
+      existingVb?.treatment === 'non_deductible' &&
+      existingVb.nonDeductibleVat > 0 &&
+      Math.abs((existingExp.netPaid || 0) - reqNet) <= 0.05 &&
+      reqVatAmt === 0 &&
+      req.vatTreatment !== 'deductible'
+  );
 
   // Determine effective VAT treatment: preserve existing non_deductible accounting split
   // when netPaid matches and the user wasn't explicitly changing tax treatment.
   let effectiveTreatment: VatTreatment;
-  if (
-    existingExp &&
-    existingVb?.treatment === 'non_deductible' &&
-    Math.abs((existingExp.netPaid || 0) - reqNet) <= 0.05 &&
-    req.vatTreatment !== 'deductible' &&
-    req.vatTreatment !== 'none'
-  ) {
+  if (canPreserveLegacyNonDeductible) {
     effectiveTreatment = 'non_deductible';
   } else if (
     req.vatTreatment === 'deductible' ||
@@ -486,14 +490,7 @@ export function buildExpensePatchFromUrgentRequest(
   let finalNonDeductibleVat: number;
   let finalNetPaid: number;
 
-  if (
-    effectiveTreatment === 'non_deductible' &&
-    existingExp &&
-    existingVb?.treatment === 'non_deductible' &&
-    Math.abs((existingExp.netPaid || 0) - reqNet) <= 0.05 &&
-    reqVatAmt === 0 &&
-    existingVb.nonDeductibleVat > 0
-  ) {
+  if (canPreserveLegacyNonDeductible && existingExp && existingVb) {
     // Keep existing folded non-deductible breakdown intact when only metadata changed
     finalPreVatBase = Number(existingVb.baseBeforeVat.toFixed(2));
     finalNonDeductibleVat = Number(existingVb.nonDeductibleVat.toFixed(2));
@@ -587,7 +584,7 @@ export function buildExpensePatchFromUrgentRequest(
 export async function syncUrgentRequestToExpense(
   req: UrgentExpenseRequest,
   existingExp: Expense,
-  options?: { includePhotos?: boolean }
+  options?: { includePhotos?: boolean; preserveExistingNonDeductibleVat?: boolean }
 ): Promise<void> {
   const patch = buildExpensePatchFromUrgentRequest(req, existingExp, options);
   await updateDoc(doc(db, 'expenses', existingExp.id), patch);

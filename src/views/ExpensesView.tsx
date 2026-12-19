@@ -931,6 +931,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       }
 
       let syncedUrgentBack = false;
+      let syncBackWarning = '';
       const isAdminUser = Boolean(
         auth.currentUser?.email === 'jaikladigital@gmail.com' && auth.currentUser?.emailVerified
       );
@@ -949,17 +950,29 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
             syncedUrgentBack = true;
           } catch (syncErr) {
             logFirestoreError(syncErr, OperationType.UPDATE, `urgent_requests/${linkedUrgent.id}`);
+            const friendlySync = formatFriendlyAccountingError(syncErr, {
+              actionLabel: 'ซิงก์ข้อมูลกลับไปคำขอเบิกด่วน',
+              targetCollection: 'urgent_requests',
+            });
+            syncBackWarning = friendlySync.message;
           }
         }
       }
 
-      toastSuccess(
-        editingExpense
-          ? syncedUrgentBack
-            ? 'อัปเดตรายจ่ายและซิงก์ข้อมูลคำขอเบิกด่วนให้ตรงกันเรียบร้อย'
-            : 'อัปเดตรายการรายจ่ายและยอด VAT เรียบร้อย'
-          : 'บันทึกรายจ่ายเข้าโปรเจกต์เรียบร้อย'
-      );
+      if (syncBackWarning) {
+        toastError(
+          'อัปเดตรายจ่ายแล้ว แต่ยังซิงก์กลับไปคำขอเบิกด่วนไม่สำเร็จ',
+          syncBackWarning
+        );
+      } else {
+        toastSuccess(
+          editingExpense
+            ? syncedUrgentBack
+              ? 'อัปเดตรายจ่ายและซิงก์ข้อมูลคำขอเบิกด่วนให้ตรงกันเรียบร้อย'
+              : 'อัปเดตรายการรายจ่ายและยอด VAT เรียบร้อย'
+            : 'บันทึกรายจ่ายเข้าโปรเจกต์เรียบร้อย'
+        );
+      }
       rememberVendorEntry({
         name: supplierName,
         taxId: form.supplierTaxId,

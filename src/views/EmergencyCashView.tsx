@@ -1205,6 +1205,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
       }
 
       let syncedUrgentBack = false;
+      let syncBackWarning = '';
       if (editingExpense && isEmailAdmin) {
         const linkedUrgent = findMatchedUrgentRequestForExpense(savedExpense, urgentRequests);
         if (linkedUrgent) {
@@ -1213,17 +1214,29 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
             syncedUrgentBack = true;
           } catch (syncErr) {
             logFirestoreError(syncErr, OperationType.UPDATE, `urgent_requests/${linkedUrgent.id}`);
+            const friendlySync = formatFriendlyAccountingError(syncErr, {
+              actionLabel: 'ซิงก์ข้อมูลกลับไปคำขอเบิกด่วน',
+              targetCollection: 'urgent_requests',
+            });
+            syncBackWarning = friendlySync.message;
           }
         }
       }
 
-      toastSuccess(
-        editingExpense
-          ? syncedUrgentBack
-            ? `อัปเดตใบเบิก ${voucherNo} และซิงก์ข้อมูลคำขอเบิกด่วนให้ตรงกันเรียบร้อย`
-            : `อัปเดตใบเบิกเงินสดฉุกเฉิน ${voucherNo} เรียบร้อย`
-          : `บันทึกเอกสาร ${voucherNo} เข้าสู่ระบบแล้ว`
-      );
+      if (syncBackWarning) {
+        toastError(
+          `อัปเดตใบเบิก ${voucherNo} แล้ว แต่ยังซิงก์กลับไปคำขอเบิกด่วนไม่สำเร็จ`,
+          syncBackWarning
+        );
+      } else {
+        toastSuccess(
+          editingExpense
+            ? syncedUrgentBack
+              ? `อัปเดตใบเบิก ${voucherNo} และซิงก์ข้อมูลคำขอเบิกด่วนให้ตรงกันเรียบร้อย`
+              : `อัปเดตใบเบิกเงินสดฉุกเฉิน ${voucherNo} เรียบร้อย`
+            : `บันทึกเอกสาร ${voucherNo} เข้าสู่ระบบแล้ว`
+        );
+      }
 
       rememberVendorEntry({
         name: vendorName,

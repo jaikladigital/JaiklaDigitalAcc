@@ -297,6 +297,15 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
     audit.duplicateVoucherGroups.length + audit.amountMismatchExpenses.length;
   const pendingSyncTotal =
     audit.matchedNeedsStatusSync.length + audit.matchedNeedsDataSync.length;
+  const cleanSyncedCount = useMemo(() => {
+    if (audit.matchedNeedsDataSync.length === 0) return audit.matchedSynced.length;
+    const driftIds = new Set(audit.matchedNeedsDataSync.map((d) => d.request.id));
+    return audit.matchedSynced.filter((m) => !driftIds.has(m.request.id)).length;
+  }, [audit.matchedSynced, audit.matchedNeedsDataSync]);
+  const expenseNewerCount = useMemo(
+    () => audit.matchedNeedsDataSync.filter((d) => d.newerSide === 'expense').length,
+    [audit.matchedNeedsDataSync]
+  );
 
   return (
     <div className="figma-card border border-slate-200 bg-white overflow-hidden">
@@ -404,6 +413,11 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
                 )
                 .join(' · ')}
               )
+              {expenseNewerCount > 0 && (
+                <span className="ms-1 text-emerald-900 font-semibold">
+                  · หมายเหตุ: มี {expenseNewerCount} รายการที่ฝั่งบัญชีรายจ่ายถูกแก้ไขล่าสุด กด &ldquo;ดูจุดที่ต่างกัน&rdquo; เพื่อเลือกทิศทางได้
+                </span>
+              )}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -458,7 +472,7 @@ export const UrgentReconciliationPanel: React.FC<UrgentReconciliationPanelProps>
         <div className="p-2.5 rounded-lg border border-emerald-200 bg-emerald-50/50">
           <div className="text-emerald-900 font-semibold">ลงบัญชีและตรงกันแล้ว</div>
           <div className="text-lg font-bold font-mono-num text-emerald-700 mt-0.5">
-            {Math.max(0, audit.matchedSynced.length - audit.matchedNeedsDataSync.length)} รายการ
+            {cleanSyncedCount} รายการ
           </div>
           <div className="text-[11px] text-slate-600">
             + บันทึกตรงในบัญชี {audit.directEmergencyExpenses.length} รายการ
