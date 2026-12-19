@@ -19,6 +19,7 @@ import {
   FileSpreadsheet,
   FileStack,
   FileText,
+  FolderOpen,
   Image as ImageIcon,
   Plus,
   Printer,
@@ -44,6 +45,7 @@ import {
   AccountingDocument,
   CompanyProfile,
   Customer,
+  DriveTaxInvoiceRecord,
   EntityLegalType,
   Expense,
   FIELD_LIMITS,
@@ -143,6 +145,10 @@ import {
   inferExpenseCategoryLabel,
   matchesDateFilter,
 } from '../utils/expenseGrouping';
+import {
+  CreateExpenseFromDrivePdfPayload,
+  DriveTaxInvoicesPanel,
+} from '../components/DriveTaxInvoicesPanel';
 
 interface ExpensesViewProps {
   expenses: Expense[];
@@ -154,6 +160,7 @@ interface ExpensesViewProps {
   company: CompanyProfile;
   teamUids: string[];
   urgentRequests?: UrgentExpenseRequest[];
+  driveTaxInvoices?: DriveTaxInvoiceRecord[];
   onOpenEmergencyTab?: () => void;
 }
 
@@ -167,9 +174,11 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   company,
   teamUids,
   urgentRequests = [],
+  driveTaxInvoices = [],
   onOpenEmergencyTab,
 }) => {
-  const [subTab, setSubTab] = useState<'list' | 'vat_audit' | 'wht_audit'>('list');
+  const [subTab, setSubTab] = useState<'list' | 'vat_audit' | 'wht_audit' | 'drive_tax_invoices'>('list');
+  const pendingDriveFileIdRef = useRef<string | null>(null);
   const [auditMonth, setAuditMonth] = useState<string>(getMonthYearFromDate(getTodayISO()));
   const [vatPeriod, setVatPeriod] = useState<string>(getMonthYearFromDate(getTodayISO()));
   const [search, setSearch] = useState('');
@@ -470,6 +479,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
       return;
     }
 
+    pendingDriveFileIdRef.current = null;
     setEditingExpense(null);
     setForm({
       projectId: projects[0].id,
@@ -511,6 +521,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     const breakdown = resolveExpenseVatBreakdown(exp);
     const seedInput =
       breakdown.treatment === 'non_deductible' ? breakdown.grossTotal : breakdown.baseBeforeVat;
+    pendingDriveFileIdRef.current = null;
     setEditingExpense(exp);
     setForm({
       projectId: exp.projectId,
@@ -543,6 +554,82 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
     setAmountInput(seedInput > 0 ? String(seedInput) : '');
     setOcrStatus('idle');
     setOcrNote('');
+    setOcrUnreadableFields([]);
+    setFieldErrors({});
+    setShowModal(true);
+  };
+
+  const handleCreateExpenseFromDrivePdf = (payload: CreateExpenseFromDrivePdfPayload) => {
+    if (projects.length === 0) {
+      if (customers.length === 0) {
+        toastError('กรุณาสร้างข้อมูลลูกค้าและโปรเจกต์ก่อน', 'ไปที่เมนู "ลูกค้า" เพื่อเพิ่มลูกค้าอย่างน้อย 1 ราย');
+        return;
+      }
+      setQuickProjForm({
+        eventName: '',
+        customerId: customers[0].id,
+        durationStart: getTodayISO(),
+        durationEnd: getTodayISO(),
+      });
+      setShowQuickProjModal(true);
+      return;
+    }
+
+    const defaultProjectId =
+      projects.find((p) => p.eventName.includes('ส่วนกลาง') || p.eventName.includes('บริษัท'))?.id ||
+      projects[0].id;
+    const suggestedCat = suggestCategoryForExpenseText(
+      `${payload.vendorName} ${payload.description}`,
+      categories
+    );
+    const hasVat = payload.vatRate > 0 || payload.vatAmount > 0;
+    const effectiveVatRate = hasVat ? (payload.vatRate > 0 ? payload.vatRate : 7) : 0;
+    const seedAmount =
+      payload.subtotal > 0
+        ? payload.subtotal
+        : payload.totalAmount > 0 && hasVat
+          ? Number((payload.totalAmount / (1 + effectiveVatRate / 100)).toFixed(2))
+          : payload.totalAmount > 0
+            ? payload.totalAmount
+            : 0;
+    const descParts = [payload.description || `ใบกำกับภาษี ${payload.fileName}`];
+    if (payload.taxInvoiceNo && !descParts[0].includes(payload.taxInvoiceNo)) {
+      descParts.push(`(เลขที่ใบกำกับภาษี: ${payload.taxInvoiceNo})`);
+    }
+
+    pendingDriveFileIdRef.current = payload.fileId;
+    setEditingExpense(null);
+    setForm({
+      projectId: defaultProjectId,
+      supplierId: '',
+      supplierName: payload.vendorName || '',
+      supplierTaxId: payload.vendorTaxId || '',
+      supplierAddress: payload.vendorAddress || '',
+      payeeEntityType: payload.vendorEntityType === 'individual' ? 'individual' : 'corporate',
+      whtIncomeCode: payload.whtRate > 0 ? '40(8)_service_3' : 'none',
+      categoryId: suggestedCat?.id || categories[0]?.id || '',
+      categoryName: suggestedCat?.name || categories[0]?.name || '',
+      description: descParts.join(' '),
+      amount: seedAmount,
+      vatRate: effectiveVatRate,
+      whtRate: payload.whtRate > 0 ? payload.whtRate : 0,
+      paymentDate: payload.receiptDate || getTodayISO(),
+      receiptUrl: '',
+      extraPhotoUrl: '',
+      scanFileUrl: payload.webViewLink || '',
+      scanFileName: payload.fileName || '',
+      scanFileType: 'application/pdf',
+      scanPageCount: 1,
+      scanFileSizeBytes: payload.sizeBytes || 0,
+      incomeType50Tawi: 'ค่าจ้างทำของ / ค่าบริการ',
+    });
+    setAmountMode(hasVat ? 'before_vat' : 'gross_total');
+    setVatTreatment(hasVat ? 'deductible' : 'none');
+    setVatNonDeductible(false);
+    setGrossIncludesWhtDeduction(false);
+    setAmountInput(seedAmount > 0 ? String(seedAmount) : '');
+    setOcrStatus('success');
+    setOcrNote(`ดึงข้อมูลจากใบกำกับภาษี PDF ใน Google Drive: ${payload.fileName} (โปรดตรวจสอบยอดเงินและหมวดหมู่ก่อนบันทึก)`);
     setOcrUnreadableFields([]);
     setFieldErrors({});
     setShowModal(true);
@@ -898,15 +985,17 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         return;
       }
 
+      let createdExpenseId: string | null = null;
       const performExpenseWrite = async () => {
         if (editingExpense) {
           await updateDoc(doc(db, 'expenses', editingExpense.id), payload);
         } else {
-          await addDoc(collection(db, 'expenses'), {
+          const ref = await addDoc(collection(db, 'expenses'), {
             ...createPayload,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
+          createdExpenseId = ref.id;
         }
       };
 
@@ -982,6 +1071,21 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         categoryName: form.categoryName,
         supplierId: form.supplierId,
       });
+      if (createdExpenseId && pendingDriveFileIdRef.current) {
+        const linkedFileId = pendingDriveFileIdRef.current;
+        pendingDriveFileIdRef.current = null;
+        try {
+          await updateDoc(doc(db, 'drive_tax_invoices', linkedFileId), {
+            matchStatus: 'linked',
+            matchedExpenseId: createdExpenseId,
+            matchConfidence: 100,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (linkErr) {
+          console.warn('Could not mark drive_tax_invoices as linked:', linkedFileId, linkErr);
+        }
+      }
+
       setEditingExpense(null);
       setShowModal(false);
     } catch (error) {
@@ -1135,12 +1239,12 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         </div>
       </div>
 
-      {/* Sub-Tab Switcher: Expenses Ledger / VAT P.P.30 Audit / WHT PND3-53 Audit */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 md:inline-flex md:mx-auto gap-2 w-full md:w-auto">
+      {/* Sub-Tab Switcher: Expenses Ledger / VAT P.P.30 Audit / WHT PND3-53 Audit / Drive PDF Tax Invoices */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 w-full">
         <button
           type="button"
           onClick={() => setSubTab('list')}
-          className={`min-h-[44px] px-4 py-2 text-xs sm:text-sm font-semibold rounded-xl border transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap ${
+          className={`min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-xl border transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap ${
             subTab === 'list'
               ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
               : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
@@ -1152,7 +1256,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         <button
           type="button"
           onClick={() => setSubTab('vat_audit')}
-          className={`min-h-[44px] px-4 py-2 text-xs sm:text-sm font-semibold rounded-xl border transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap ${
+          className={`min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-xl border transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap ${
             subTab === 'vat_audit'
               ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
               : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
@@ -1164,15 +1268,45 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         <button
           type="button"
           onClick={() => setSubTab('wht_audit')}
-          className={`min-h-[44px] px-4 py-2 text-xs sm:text-sm font-semibold rounded-xl border transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap ${
+          className={`min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-xl border transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap ${
             subTab === 'wht_audit'
               ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
               : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
           }`}
         >
           <ClipboardCheck className="w-4 h-4 shrink-0" />
-          ตรวจเช็กและยื่น ภ.ง.ด. 3 / 53 (สรรพากร)
+          ตรวจเช็กและยื่น ภ.ง.ด. 3 / 53
         </button>
+        {(() => {
+          const drivePendingCount = driveTaxInvoices.filter(
+            (r) => r.matchStatus !== 'linked' && r.matchStatus !== 'scan_error'
+          ).length;
+          return (
+            <button
+              type="button"
+              onClick={() => setSubTab('drive_tax_invoices')}
+              className={`min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-xl border transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap ${
+                subTab === 'drive_tax_invoices'
+                  ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+              }`}
+            >
+              <FolderOpen className="w-4 h-4 shrink-0" />
+              <span>ใบกำกับภาษี PDF (Drive)</span>
+              {drivePendingCount > 0 && (
+                <span
+                  className={`px-1.5 py-0.5 text-[10px] font-bold font-mono-num rounded-full leading-none ${
+                    subTab === 'drive_tax_invoices'
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'bg-amber-100 text-amber-800 border border-amber-300'
+                  }`}
+                >
+                  {drivePendingCount}
+                </span>
+              )}
+            </button>
+          );
+        })()}
       </div>
 
       {subTab === 'list' ? (
@@ -2046,7 +2180,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
             </div>
           );
         })()
-      ) : (
+      ) : subTab === 'wht_audit' ? (
         /* WHT Revenue Department Audit & PND3 / PND53 Filing View */
         (() => {
           const monthExpenses = expenses.filter((e) => e.monthYear === auditMonth);
@@ -2375,6 +2509,18 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
             </div>
           );
         })()
+      ) : (
+        <DriveTaxInvoicesPanel
+          expenses={expenses}
+          driveRecords={driveTaxInvoices}
+          company={company}
+          teamUids={teamUids}
+          onCreateExpenseFromPdf={handleCreateExpenseFromDrivePdf}
+          onEditExpense={(exp) => {
+            setSubTab('list');
+            openEditExpense(exp);
+          }}
+        />
       )}
 
       {/* Add / Edit Expense Modal */}

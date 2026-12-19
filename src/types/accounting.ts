@@ -400,6 +400,50 @@ export interface UrgentExpenseRequest {
   updatedAt?: Timestamp;
 }
 
+export type DriveTaxInvoiceMatchStatus =
+  | 'linked'
+  | 'exact_match'
+  | 'partial_match'
+  | 'mismatch_warning'
+  | 'unmatched'
+  | 'scan_error';
+
+export interface DriveTaxInvoiceRecord {
+  id: string; // Drive fileId
+  folderId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  webViewLink: string;
+  md5Checksum?: string;
+  modifiedTime?: string;
+  isFullTaxInvoice?: boolean;
+  taxInvoiceNo?: string;
+  vendorName?: string;
+  vendorTaxId?: string;
+  vendorEntityType?: 'corporate' | 'individual' | 'unknown';
+  vendorAddress?: string;
+  buyerName?: string;
+  buyerTaxId?: string;
+  buyerCheckOk?: boolean;
+  receiptDate?: string;
+  description?: string;
+  subtotal?: number;
+  vatRate?: number;
+  vatAmount?: number;
+  whtRate?: number;
+  totalAmount?: number;
+  matchStatus: DriveTaxInvoiceMatchStatus;
+  matchedExpenseId?: string;
+  matchConfidence?: number;
+  diffSummary?: string;
+  readabilityNote?: string;
+  createdBy: string;
+  teamUids: string[];
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
 export const FIELD_LIMITS = {
   id: 128,
   companyName: 250,

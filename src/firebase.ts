@@ -1,5 +1,5 @@
 import { initializeApp, FirebaseApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, Auth } from 'firebase/auth';
+import { getAuth, GoogleAuthProvider, Auth, signInWithPopup, User } from 'firebase/auth';
 import {
   getFirestore,
   Firestore,
@@ -34,7 +34,9 @@ const firebaseConfig = {
     import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || appletConfig.messagingSenderId,
   appId: import.meta.env.VITE_FIREBASE_APP_ID || appletConfig.appId,
   firestoreDatabaseId:
-    import.meta.env.VITE_FIREBASE_DATABASE_ID || appletConfig.firestoreDatabaseId || '(default)',
+    import.meta.env.VITE_FIREBASE_DATABASE_ID ||
+    (appletConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+    '(default)',
 };
 
 export const app: FirebaseApp = initializeApp(firebaseConfig);
@@ -49,7 +51,57 @@ export const db: Firestore =
 
 export const auth: Auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.addScope('https://www.googleapis.com/auth/drive.readonly');
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+// Strict in-memory cache for Google Drive OAuth access token (never stored in localStorage/sessionStorage)
+let cachedDriveAccessToken: string | null = null;
+let driveTokenExpiresAt = 0;
+
+export function setDriveAccessToken(token: string | null, expiresInSeconds = 3300): void {
+  if (!token) {
+    cachedDriveAccessToken = null;
+    driveTokenExpiresAt = 0;
+    return;
+  }
+  cachedDriveAccessToken = token;
+  driveTokenExpiresAt = Date.now() + expiresInSeconds * 1000;
+}
+
+export function getDriveAccessToken(): string | null {
+  if (!cachedDriveAccessToken) return null;
+  if (driveTokenExpiresAt > 0 && Date.now() >= driveTokenExpiresAt) {
+    cachedDriveAccessToken = null;
+    driveTokenExpiresAt = 0;
+    return null;
+  }
+  return cachedDriveAccessToken;
+}
+
+export function clearDriveAccessToken(): void {
+  cachedDriveAccessToken = null;
+  driveTokenExpiresAt = 0;
+}
+
+export async function requestDriveAccessToken(): Promise<{ user: User; accessToken: string }> {
+  const driveProvider = new GoogleAuthProvider();
+  driveProvider.addScope('https://www.googleapis.com/auth/drive.readonly');
+  if (auth.currentUser?.email) {
+    driveProvider.setCustomParameters({
+      login_hint: auth.currentUser.email,
+      prompt: 'consent',
+    });
+  } else {
+    driveProvider.setCustomParameters({ prompt: 'select_account' });
+  }
+  const result = await signInWithPopup(auth, driveProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (!credential?.accessToken) {
+    throw new Error('ไม่ได้รับสิทธิ์เข้าถึง Google Drive จากหน้าต่างยืนยันตัวตน กรุณาลองใหม่อีกครั้ง');
+  }
+  setDriveAccessToken(credential.accessToken);
+  return { user: result.user, accessToken: credential.accessToken };
+}
 
 export const storage: FirebaseStorage = getStorage(app);
 

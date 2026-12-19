@@ -30,6 +30,10 @@ export interface ReceiptExtractResult {
   pageCountScanned: number;
   pageSummary: string;
   unreadableFields: string[];
+  isFullTaxInvoice?: boolean;
+  taxInvoiceNo?: string;
+  buyerName?: string;
+  buyerTaxId?: string;
 }
 
 export class ReceiptExtractError extends Error {
@@ -97,6 +101,10 @@ export async function extractReceiptFromImage(
     '13. totalAmount: ยอดเงินรวมทั้งสิ้นจากหน้าสรุป',
     '14. pageSummary: สรุปย่อว่าแต่ละหน้าในไฟล์สแกนหลายหน้ามีเนื้อหาอะไรบ้าง',
     '15. unreadableFields: รายชื่อช่องที่ภาพเบลอ/ขาดหาย/อ่านไม่ชัด จาก ["vendorName", "vendorTaxId", "receiptDate", "description", "amount"]',
+    '16. isFullTaxInvoice: true หากเอกสารมีองค์ประกอบใบกำกับภาษีเต็มรูปแบบครบถ้วน (คำว่าใบกำกับภาษี, ชื่อ-ที่อยู่-เลขผู้เสียภาษีผู้ออก, ชื่อ-ที่อยู่-เลขผู้เสียภาษีผู้ซื้อ, เลขที่เอกสาร, วันที่, มูลค่าและ VAT)',
+    '17. taxInvoiceNo: เลขที่ใบกำกับภาษี / Invoice No. / เลขที่เอกสาร (ถ้ามี; ถ้าไม่มีให้ใส่ "")',
+    '18. buyerName: ชื่อผู้ซื้อ/ลูกค้าที่ระบุบนเอกสาร (เช่น บริษัท ใจกล้า ดิจิตอล จำกัด; ถ้าไม่มีให้ใส่ "")',
+    '19. buyerTaxId: เลขประจำตัวผู้เสียภาษีของผู้ซื้อ 13 หลัก (ถ้ามี; ถ้าไม่มีให้ใส่ "")',
     'ห้ามเดาตัวเลขหรือข้อความที่มองไม่เห็นเด็ดขาด',
   ].join('\n');
 
@@ -142,6 +150,10 @@ export async function extractReceiptFromImage(
               type: Type.ARRAY,
               items: { type: Type.STRING },
             },
+            isFullTaxInvoice: { type: Type.BOOLEAN },
+            taxInvoiceNo: { type: Type.STRING },
+            buyerName: { type: Type.STRING },
+            buyerTaxId: { type: Type.STRING },
           },
         },
       },
@@ -204,6 +216,10 @@ export async function extractReceiptFromImage(
       unreadableFields: Array.isArray(parsed.unreadableFields)
         ? parsed.unreadableFields.map((x) => String(x))
         : [],
+      isFullTaxInvoice: Boolean(parsed.isFullTaxInvoice),
+      taxInvoiceNo: String(parsed.taxInvoiceNo || '').trim(),
+      buyerName: String(parsed.buyerName || '').trim(),
+      buyerTaxId: String(parsed.buyerTaxId || '').replace(/\D/g, '').slice(0, 20),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'ไม่สามารถสแกนเอกสารได้ในขณะนี้';

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  GoogleAuthProvider,
   User,
   onAuthStateChanged,
   signInWithPopup,
@@ -40,10 +41,12 @@ import Swal from 'sweetalert2';
 import {
   app,
   auth,
+  clearDriveAccessToken,
   db,
   googleProvider,
   logFirestoreError,
   OperationType,
+  setDriveAccessToken,
   testConnection,
 } from './firebase';
 import {
@@ -54,6 +57,7 @@ import {
   Customer,
   DEFAULT_COMPANY_LOGO,
   DEFAULT_COMPANY_PROFILE,
+  DriveTaxInvoiceRecord,
   Expense,
   Project,
   ServiceCategory,
@@ -150,6 +154,7 @@ function MainApp() {
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [annualLedgers, setAnnualLedgers] = useState<AnnualFinancialLedger[]>([]);
   const [urgentRequests, setUrgentRequests] = useState<UrgentExpenseRequest[]>([]);
+  const [driveTaxInvoices, setDriveTaxInvoices] = useState<DriveTaxInvoiceRecord[]>([]);
 
   const [publicUrgentOpen, setPublicUrgentOpen] = useState<boolean>(
     () =>
@@ -171,6 +176,8 @@ function MainApp() {
       setAuthReady(true);
 
       if (!firebaseUser) {
+        clearDriveAccessToken();
+        setDriveTaxInvoices([]);
         setUserProfile(null);
         return;
       }
@@ -382,6 +389,21 @@ function MainApp() {
       }
     );
 
+    const unsubDriveTaxInvoices = onSnapshot(
+      scopedQuery('drive_tax_invoices'),
+      (snap) => {
+        const rows = snap.docs.map((d) => ({
+          ...(d.data() as Omit<DriveTaxInvoiceRecord, 'id'>),
+          id: d.id,
+        }));
+        rows.sort((a, b) => (b.modifiedTime || '').localeCompare(a.modifiedTime || ''));
+        setDriveTaxInvoices(rows);
+      },
+      (err) => {
+        logFirestoreError(err, OperationType.LIST, 'drive_tax_invoices');
+      }
+    );
+
     let unsubTeam: () => void = () => {};
     let unsubUrgentRequests: () => void = () => {};
     if (isEmailAdmin) {
@@ -418,6 +440,7 @@ function MainApp() {
       unsubDocs();
       unsubExpenses();
       unsubAnnualLedgers();
+      unsubDriveTaxInvoices();
       unsubTeam();
       unsubUrgentRequests();
     };
@@ -483,7 +506,11 @@ function MainApp() {
   const handleGoogleSignIn = async () => {
     setSigningIn(true);
     try {
-      await signInWithPopup(auth, googleProvider);
+      const result = await signInWithPopup(auth, googleProvider);
+      const cred = GoogleAuthProvider.credentialFromResult(result);
+      if (cred?.accessToken) {
+        setDriveAccessToken(cred.accessToken);
+      }
       toastSuccess('เข้าสู่ระบบสำเร็จ', 'ยินดีต้อนรับเข้าสู่ระบบบัญชี บริษัท ใจกล้า ดิจิตอล จำกัด');
     } catch (error: unknown) {
       const errObj = error as { code?: string; message?: string };
@@ -566,6 +593,8 @@ function MainApp() {
   };
 
   const handleSignOut = async () => {
+    clearDriveAccessToken();
+    setDriveTaxInvoices([]);
     await signOut(auth);
     toastSuccess('ออกจากระบบเรียบร้อย');
   };
@@ -1128,6 +1157,7 @@ function MainApp() {
               company={company}
               teamUids={teamUids}
               urgentRequests={urgentRequests}
+              driveTaxInvoices={driveTaxInvoices}
               onOpenEmergencyTab={() => setActiveTab('emergency')}
             />
           )}

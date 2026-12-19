@@ -346,6 +346,46 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["voucherNo", "payerType", "payerName", "submitterLineId", "submitterEmail", "submitterPhone", "projectName", "description", "amount", "vatRate", "vatAmount", "whtRate", "whtAmount", "netPaid", "paymentDate", "status", "createdAt", "updatedAt"]
+    },
+    "DriveTaxInvoiceRecord": {
+      "title": "DriveTaxInvoiceRecord",
+      "description": "Metadata and AI reconciliation results for full tax invoice PDF files stored in the linked Google Drive folder.",
+      "type": "object",
+      "properties": {
+        "folderId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 250 },
+        "mimeType": { "type": "string", "maxLength": 100 },
+        "sizeBytes": { "type": "number" },
+        "webViewLink": { "type": "string", "maxLength": 2000 },
+        "md5Checksum": { "type": "string", "maxLength": 128 },
+        "modifiedTime": { "type": "string", "maxLength": 60 },
+        "isFullTaxInvoice": { "type": "boolean" },
+        "taxInvoiceNo": { "type": "string", "maxLength": 100 },
+        "vendorName": { "type": "string", "maxLength": 250 },
+        "vendorTaxId": { "type": "string", "maxLength": 30 },
+        "vendorEntityType": { "type": "string", "enum": ["corporate", "individual", "unknown"] },
+        "vendorAddress": { "type": "string", "maxLength": 600 },
+        "buyerName": { "type": "string", "maxLength": 250 },
+        "buyerTaxId": { "type": "string", "maxLength": 30 },
+        "buyerCheckOk": { "type": "boolean" },
+        "receiptDate": { "type": "string", "maxLength": 30 },
+        "description": { "type": "string", "maxLength": 500 },
+        "subtotal": { "type": "number" },
+        "vatRate": { "type": "number" },
+        "vatAmount": { "type": "number" },
+        "whtRate": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "matchStatus": { "type": "string", "enum": ["linked", "exact_match", "partial_match", "mismatch_warning", "unmatched", "scan_error"] },
+        "matchedExpenseId": { "type": "string", "maxLength": 128 },
+        "matchConfidence": { "type": "number" },
+        "diffSummary": { "type": "string", "maxLength": 800 },
+        "readabilityNote": { "type": "string", "maxLength": 500 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "teamUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["folderId", "fileName", "mimeType", "sizeBytes", "webViewLink", "matchStatus", "createdBy", "teamUids", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -392,6 +432,10 @@
     "/urgent_requests/{requestId}": {
       "schema": { "$ref": "#/entities/UrgentExpenseRequest" },
       "description": "Public no-login urgent cash disbursement submissions awaiting admin verification."
+    },
+    "/drive_tax_invoices/{fileId}": {
+      "schema": { "$ref": "#/entities/DriveTaxInvoiceRecord" },
+      "description": "Metadata and AI reconciliation status for full tax invoice PDFs linked from Google Drive."
     }
   }
 }

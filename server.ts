@@ -86,6 +86,98 @@ async function startServer() {
     }
   });
 
+  app.post('/api/drive-extract-pdf', async (req, res) => {
+    const authHeader = String(req.headers.authorization || '').trim();
+    if (!authHeader.startsWith('Bearer ') || authHeader.length < 20) {
+      res.status(401).json({
+        ok: false,
+        error: 'ไม่พบสิทธิ์เข้าถึง Google Drive กรุณากดเชื่อมต่อ Google Drive ใหม่อีกครั้ง',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as { fileId?: string; mimeType?: string };
+    const fileId = String(body.fileId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{5,128}$/.test(fileId)) {
+      res.status(400).json({ ok: false, error: 'รหัสไฟล์ Google Drive ไม่ถูกต้อง' });
+      return;
+    }
+
+    try {
+      const driveUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+      const driveRes = await fetch(driveUrl, {
+        headers: {
+          Authorization: authHeader,
+        },
+      });
+
+      if (driveRes.status === 401) {
+        res.status(401).json({
+          ok: false,
+          error: 'สิทธิ์การเชื่อมต่อ Google Drive หมดอายุ กรุณากดเชื่อมต่อใหม่อีกครั้ง',
+        });
+        return;
+      }
+      if (driveRes.status === 403 || driveRes.status === 404) {
+        res.status(driveRes.status).json({
+          ok: false,
+          error: 'ไม่สามารถดาวน์โหลดไฟล์จาก Google Drive ได้ กรุณาตรวจสอบสิทธิ์การเข้าถึงโฟลเดอร์',
+        });
+        return;
+      }
+      if (!driveRes.ok) {
+        res.status(502).json({
+          ok: false,
+          error: `Google Drive ตอบกลับผิดพลาด (HTTP ${driveRes.status})`,
+        });
+        return;
+      }
+
+      const contentLen = Number(driveRes.headers.get('content-length') || 0);
+      if (contentLen > 18 * 1024 * 1024) {
+        res.status(413).json({
+          ok: false,
+          error: 'ไฟล์ PDF มีขนาดใหญ่เกิน 18 MB ไม่สามารถส่งสแกนอัตโนมัติได้',
+        });
+        return;
+      }
+
+      const arrayBuf = await driveRes.arrayBuffer();
+      if (arrayBuf.byteLength === 0) {
+        res.status(400).json({ ok: false, error: 'ไฟล์ PDF นี้มีขนาด 0 ไบต์หรือว่างเปล่า' });
+        return;
+      }
+      if (arrayBuf.byteLength > 18 * 1024 * 1024) {
+        res.status(413).json({
+          ok: false,
+          error: 'ไฟล์ PDF มีขนาดใหญ่เกิน 18 MB ไม่สามารถส่งสแกนอัตโนมัติได้',
+        });
+        return;
+      }
+
+      const base64Data = Buffer.from(arrayBuf).toString('base64');
+      const mimeType =
+        body.mimeType && /^(application\/pdf|image\/(jpeg|png|webp))$/i.test(body.mimeType)
+          ? body.mimeType
+          : 'application/pdf';
+
+      const data = await extractReceiptFromImage({
+        imageBase64: base64Data,
+        mimeType,
+      });
+      res.json({ ok: true, data });
+    } catch (err) {
+      if (err instanceof ReceiptExtractError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'ไม่สามารถอ่านไฟล์ PDF จาก Google Drive ได้',
+      });
+    }
+  });
+
   app.post('/api/suggest-vendor', async (req, res) => {
     const body = (req.body || {}) as VendorSuggestInput;
     try {

@@ -453,6 +453,55 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidDriveTaxInvoiceRecord(data) {
+      let k = data.keys();
+      return k.hasAll([
+          'folderId', 'fileName', 'mimeType', 'sizeBytes', 'webViewLink',
+          'matchStatus', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'
+        ])
+        && k.hasOnly([
+          'folderId', 'fileName', 'mimeType', 'sizeBytes', 'webViewLink',
+          'md5Checksum', 'modifiedTime', 'isFullTaxInvoice', 'taxInvoiceNo',
+          'vendorName', 'vendorTaxId', 'vendorEntityType', 'vendorAddress',
+          'buyerName', 'buyerTaxId', 'buyerCheckOk', 'receiptDate', 'description',
+          'subtotal', 'vatRate', 'vatAmount', 'whtRate', 'totalAmount',
+          'matchStatus', 'matchedExpenseId', 'matchConfidence', 'diffSummary',
+          'readabilityNote', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'
+        ])
+        && data.folderId is string && data.folderId.size() >= 1 && data.folderId.size() <= 128
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 250
+        && data.mimeType is string && data.mimeType.size() <= 100
+        && data.sizeBytes is number && data.sizeBytes >= 0
+        && data.webViewLink is string && data.webViewLink.size() <= 2000
+        && (!('md5Checksum' in data) || (data.md5Checksum is string && data.md5Checksum.size() <= 128))
+        && (!('modifiedTime' in data) || (data.modifiedTime is string && data.modifiedTime.size() <= 60))
+        && (!('isFullTaxInvoice' in data) || data.isFullTaxInvoice is bool)
+        && (!('taxInvoiceNo' in data) || (data.taxInvoiceNo is string && data.taxInvoiceNo.size() <= 100))
+        && (!('vendorName' in data) || (data.vendorName is string && data.vendorName.size() <= 250))
+        && (!('vendorTaxId' in data) || (data.vendorTaxId is string && data.vendorTaxId.size() <= 30))
+        && (!('vendorEntityType' in data) || data.vendorEntityType in ['corporate', 'individual', 'unknown'])
+        && (!('vendorAddress' in data) || (data.vendorAddress is string && data.vendorAddress.size() <= 600))
+        && (!('buyerName' in data) || (data.buyerName is string && data.buyerName.size() <= 250))
+        && (!('buyerTaxId' in data) || (data.buyerTaxId is string && data.buyerTaxId.size() <= 30))
+        && (!('buyerCheckOk' in data) || data.buyerCheckOk is bool)
+        && (!('receiptDate' in data) || (data.receiptDate is string && data.receiptDate.size() <= 30))
+        && (!('description' in data) || (data.description is string && data.description.size() <= 500))
+        && (!('subtotal' in data) || (data.subtotal is number && data.subtotal >= 0))
+        && (!('vatRate' in data) || (data.vatRate is number && data.vatRate >= 0 && data.vatRate <= 30))
+        && (!('vatAmount' in data) || (data.vatAmount is number && data.vatAmount >= 0))
+        && (!('whtRate' in data) || (data.whtRate is number && data.whtRate >= 0 && data.whtRate <= 30))
+        && (!('totalAmount' in data) || (data.totalAmount is number && data.totalAmount >= 0))
+        && data.matchStatus in ['linked', 'exact_match', 'partial_match', 'mismatch_warning', 'unmatched', 'scan_error']
+        && (!('matchedExpenseId' in data) || (data.matchedExpenseId is string && data.matchedExpenseId.size() <= 128))
+        && (!('matchConfidence' in data) || (data.matchConfidence is number && data.matchConfidence >= 0 && data.matchConfidence <= 100))
+        && (!('diffSummary' in data) || (data.diffSummary is string && data.diffSummary.size() <= 800))
+        && (!('readabilityNote' in data) || (data.readabilityNote is string && data.readabilityNote.size() <= 500))
+        && isValidId(data.createdBy)
+        && isValidTeamList(data.teamUids)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // 4. Collection Rules
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -712,6 +761,25 @@ service cloud.firestore {
         && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time;
       allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    match /drive_tax_invoices/{fileId} {
+      allow get: if isValidId(fileId) && (isAdmin() || (resource != null && isTeamMember(existing())));
+      allow list: if isVerifiedUser() && (isEmailAdmin() || existing().createdBy == request.auth.uid || request.auth.uid in existing().teamUids);
+      allow create: if isValidId(fileId)
+        && isVerifiedUser()
+        && isValidDriveTaxInvoiceRecord(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(fileId)
+        && isVerifiedUser()
+        && isValidDriveTaxInvoiceRecord(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isAdmin() || isTeamMember(existing()));
+      allow delete: if isValidId(fileId) && (isAdmin() || (isVerifiedUser() && existing().createdBy == request.auth.uid));
     }
   }
 }

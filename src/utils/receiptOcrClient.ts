@@ -18,6 +18,10 @@ export interface ReceiptOcrData {
   pageCountScanned: number;
   pageSummary: string;
   unreadableFields: string[];
+  isFullTaxInvoice?: boolean;
+  taxInvoiceNo?: string;
+  buyerName?: string;
+  buyerTaxId?: string;
 }
 
 export interface ReceiptOcrResponse {
