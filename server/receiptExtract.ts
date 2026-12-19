@@ -10,6 +10,8 @@ export interface ReceiptExtractRequest {
   imageBase64?: string;
   mimeType?: string;
   pages?: ScannedPagePart[];
+  rawText?: string;
+  pageCount?: number;
 }
 
 export interface ReceiptExtractResult {
@@ -157,7 +159,10 @@ export async function extractReceiptFromImage(
     }))
     .filter((p) => p.data.length > 0);
 
-  if (cleanPages.length === 0) {
+  const rawTextInput = typeof input.rawText === 'string' ? input.rawText.trim().slice(0, 14000) : '';
+  const hasRawText = rawTextInput.length >= 20;
+
+  if (!hasRawText && cleanPages.length === 0) {
     throw new ReceiptExtractError('ไม่พบข้อมูลรูปภาพหรือหน้าเอกสารสำหรับสแกน', 400);
   }
 
@@ -195,10 +200,14 @@ export async function extractReceiptFromImage(
   ].join('\n');
 
   const isSinglePdf =
-    cleanPages.length === 1 && cleanPages[0].mimeType.toLowerCase() === 'application/pdf';
-  let extractMode: 'text' | 'vision' = 'vision';
-  let extractedPdfPageCount = cleanPages.length;
-  let pdfTextOutput: PdfTextExtractionOutput | null = null;
+    !hasRawText && cleanPages.length === 1 && cleanPages[0].mimeType.toLowerCase() === 'application/pdf';
+  let extractMode: 'text' | 'vision' = hasRawText ? 'text' : 'vision';
+  let extractedPdfPageCount = hasRawText
+    ? Math.max(1, Number(input.pageCount) || 1)
+    : cleanPages.length;
+  let pdfTextOutput: PdfTextExtractionOutput | null = hasRawText
+    ? { text: rawTextInput, pageCount: extractedPdfPageCount, usable: true }
+    : null;
 
   if (isSinglePdf) {
     pdfTextOutput = await extractTextFromPdfBase64(cleanPages[0].data);

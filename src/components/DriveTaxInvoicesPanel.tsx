@@ -335,7 +335,7 @@ export const DriveTaxInvoicesPanel: React.FC<DriveTaxInvoicesPanelProps> = ({
       const activeTeam = sanitizeTeamUids(uid, teamUids);
       const existingRec = recordById.get(file.id);
 
-      const aiRes = await extractDrivePdfWithAi(file, token);
+      const aiRes = await extractDrivePdfWithAi(file, token, company.taxId);
       if (!aiRes.ok || !aiRes.data) {
         if (aiRes.status === 401) {
           clearDriveAccessToken();
@@ -1543,8 +1543,15 @@ export const DriveTaxInvoicesPanel: React.FC<DriveTaxInvoicesPanelProps> = ({
                     {rec?.taxInvoiceNo && <span>· เลขที่ใบกำกับ: {rec.taxInvoiceNo}</span>}
                     {rec?.extractMode && st !== 'scan_error' && (
                       <span className="text-slate-600">
-                        · {rec.extractMode === 'text' ? 'อ่านจากข้อความ PDF (e-Tax)' : 'อ่านจากภาพ (AI)'}
-                        {rec.extractedModel ? ` · ${rec.extractedModel}` : ''}
+                        ·{' '}
+                        {rec.extractedModel === 'local-pdf-parser'
+                          ? 'อ่านอัตโนมัติในเบราว์เซอร์ (โหมดสำรอง)'
+                          : rec.extractMode === 'text'
+                            ? 'อ่านจากข้อความ PDF (e-Tax)'
+                            : 'อ่านจากภาพ (AI)'}
+                        {rec.extractedModel && rec.extractedModel !== 'local-pdf-parser'
+                          ? ` · ${rec.extractedModel}`
+                          : ''}
                       </span>
                     )}
                     {!row.inDriveNow && (
@@ -1673,6 +1680,13 @@ export const DriveTaxInvoicesPanel: React.FC<DriveTaxInvoicesPanelProps> = ({
                     {st === 'scan_error' && rec.diffSummary && (
                       <div className="text-[11px] text-rose-700 font-semibold">{rec.diffSummary}</div>
                     )}
+                    {st !== 'scan_error' &&
+                      rec.extractedModel === 'local-pdf-parser' &&
+                      rec.readabilityNote && (
+                        <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                          {rec.readabilityNote}
+                        </div>
+                      )}
                   </div>
 
                   {/* Right: Matched Accounting Ledger Record */}

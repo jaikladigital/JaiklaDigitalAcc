@@ -34,12 +34,26 @@ interface ReceiptExtractResult {
   pageCountScanned: number;
   pageSummary: string;
   unreadableFields: string[];
+  isFullTaxInvoice?: boolean;
+  taxInvoiceNo?: string;
+  buyerName?: string;
+  buyerTaxId?: string;
+  extractMode?: 'text' | 'vision';
+  extractedModel?: string;
 }
+
+const FALLBACK_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-helium',
+  'gemini-3.5-flash-lite',
+] as const;
 
 function parseRequestBody(rawBody: unknown): {
   imageBase64?: string;
   mimeType?: string;
   pages?: ScannedPagePart[];
+  rawText?: string;
+  pageCount?: number;
 } {
   if (!rawBody) return {};
   if (typeof rawBody === 'string') {
@@ -48,6 +62,8 @@ function parseRequestBody(rawBody: unknown): {
         imageBase64?: string;
         mimeType?: string;
         pages?: ScannedPagePart[];
+        rawText?: string;
+        pageCount?: number;
       };
     } catch {
       return {};
@@ -58,10 +74,33 @@ function parseRequestBody(rawBody: unknown): {
       imageBase64?: string;
       mimeType?: string;
       pages?: ScannedPagePart[];
+      rawText?: string;
+      pageCount?: number;
     };
   }
   return {};
 }
+
+function isRetryableError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const lower = raw.toLowerCase();
+  return (
+    raw.includes('503') ||
+    raw.includes('500') ||
+    raw.includes('504') ||
+    raw.includes('429') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('timeout') ||
+    lower.includes('fetch failed') ||
+    lower.includes('econnreset')
+  );
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function parseGeminiJson(rawText: string): Partial<ReceiptExtractResult> | null {
   const cleaned = rawText
@@ -93,6 +132,8 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
     }
 
     const body = parseRequestBody(req.body);
+    const rawTextInput = typeof body.rawText === 'string' ? body.rawText.trim().slice(0, 14000) : '';
+
     const rawPages: ScannedPagePart[] =
       Array.isArray(body.pages) && body.pages.length > 0
         ? body.pages
@@ -109,8 +150,8 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       }))
       .filter((p) => p.data.length > 0);
 
-    if (cleanPages.length === 0) {
-      res.status(400).json({ ok: false, error: 'ไม่พบข้อมูลรูปภาพหรือไฟล์เอกสารสำหรับสแกน' });
+    if (!rawTextInput && cleanPages.length === 0) {
+      res.status(400).json({ ok: false, error: 'ไม่พบข้อมูลรูปภาพหรือข้อความเอกสารสำหรับสแกน' });
       return;
     }
 
@@ -133,12 +174,16 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       },
     });
 
+    const extractMode: 'text' | 'vision' = rawTextInput.length >= 20 ? 'text' : 'vision';
+    const pageCountScanned =
+      extractMode === 'text' ? Math.max(1, Number(body.pageCount) || 1) : cleanPages.length;
+
     const promptText = [
-      `โปรดอ่านข้อมูลจากเอกสารที่สแกนหรือรูปใบเสร็จ/สลิปทั้งหมด ${cleanPages.length} หน้า แล้วสรุปส่งคืนเป็น JSON:`,
-      '1. ตรวจสอบก่อนว่าภาพชัดเจนพออ่านได้หรือไม่ ถ้าเบลอ มืด ตัดขอบ หรืออ่านไม่ได้ ให้ตั้ง readable = false และอธิบายใน readabilityNote',
+      `โปรดอ่านข้อมูลจากเอกสารที่สแกนหรือรูปใบเสร็จ/ใบกำกับภาษีทั้งหมด ${pageCountScanned} หน้า แล้วสรุปส่งคืนเป็น JSON:`,
+      '1. ตรวจสอบก่อนว่าชัดเจนพออ่านได้หรือไม่ ถ้าเบลอ มืด ตัดขอบ หรืออ่านไม่ได้ ให้ตั้ง readable = false และอธิบายใน readabilityNote',
       '2. vendorName: ชื่อร้านค้า บริษัท ห้างหุ้นส่วน หรือบุคคลผู้รับเงินบนหัวบิล/ใบเสร็จ/สลิป (ถ้าอ่านไม่ได้ให้ใส่ "")',
       '3. vendorTaxId: เลขประจำตัวผู้เสียภาษี 13 หลัก หรือเลขบัตรประชาชน (ถ้ามี; ถ้าไม่มีให้ใส่ "")',
-      '4. vendorEntityType: วิเคราะห์ว่าเป็น "corporate" (บริษัท/หจก./มูลนิธิ/เลข Tax ID ขึ้นต้นด้วย 0) หรือ "individual" (บุคคลธรรมดา/ร้านค้าบุคคล/เลขบัตร 13 หลักขึ้นต้น 1-8) หรือ "unknown"',
+      '4. vendorEntityType: วิเคราะห์ว่าเป็น "corporate" หรือ "individual" หรือ "unknown"',
       '5. vendorAddress: ที่อยู่ของร้านค้า/ผู้รับเงิน (ถ้ามี)',
       '6. receiptDate: วันที่บนเอกสาร แปลงเป็น YYYY-MM-DD (ค.ศ. เสมอ ถ้าบนบิลเป็น พ.ศ. เช่น 2569 ให้ลบ 543 เป็น 2026)',
       '7. documentCategory: ระบุประเภทเอกสาร เช่น "ใบเสร็จรับเงิน", "ใบกำกับภาษี", "ใบแจ้งหนี้/วางบิล", "หนังสือรับรอง 50 ทวิ", "สลิปโอนเงิน"',
@@ -149,57 +194,112 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       '12. whtRate: หากเอกสารระบุหัก ณ ที่จ่ายไว้ ให้ระบุอัตรา เช่น 3, 2, 1, 5 (ถ้าไม่มีให้ใส่ 0)',
       '13. totalAmount: ยอดเงินรวมทั้งสิ้น',
       '14. pageSummary: สรุปย่อเนื้อหาแต่ละหน้า',
-      '15. unreadableFields: รายชื่อช่องที่ภาพเบลอ/ขาดหาย/อ่านไม่ชัด จาก ["vendorName", "vendorTaxId", "receiptDate", "description", "amount"]',
+      '15. unreadableFields: รายชื่อช่องที่อ่านไม่ชัด จาก ["vendorName", "vendorTaxId", "receiptDate", "description", "amount"]',
+      '16. isFullTaxInvoice: true หากเอกสารมีองค์ประกอบใบกำกับภาษีเต็มรูปแบบครบถ้วน',
+      '17. taxInvoiceNo: เลขที่ใบกำกับภาษี / Invoice No. (ถ้ามี; ถ้าไม่มีให้ใส่ "")',
+      '18. buyerName: ชื่อผู้ซื้อ/ลูกค้าบนเอกสาร (ถ้ามี; ถ้าไม่มีให้ใส่ "")',
+      '19. buyerTaxId: เลขประจำตัวผู้เสียภาษีของผู้ซื้อ 13 หลัก (ถ้ามี; ถ้าไม่มีให้ใส่ "")',
       'ห้ามเดาตัวเลขหรือข้อความที่มองไม่เห็นเด็ดขาด',
     ].join('\n');
 
-    const contentParts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [];
-    for (const p of cleanPages) {
-      contentParts.push({ text: `--- หน้าที่ ${p.pageNumber} ---` });
+    const contentParts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> =
+      [];
+    if (extractMode === 'text') {
       contentParts.push({
-        inlineData: {
-          mimeType: p.mimeType,
-          data: p.data,
-        },
+        text: `ข้อความที่ดึงได้จากไฟล์ PDF (e-Tax / เอกสารดิจิทัล):\n\n${rawTextInput}\n\n${promptText}`,
       });
-    }
-    contentParts.push({ text: promptText });
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: { parts: contentParts },
-      config: {
-        systemInstruction:
-          'คุณคือผู้เชี่ยวชาญด้านบัญชีและภาษีอากรไทยของ บริษัท ใจกล้า ดิจิตอล จำกัด ที่สกัดข้อมูลจากใบเสร็จ สลิป และเอกสารสแกนได้อย่างแม่นยำ ตรงไปตรงมา',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            readable: { type: Type.BOOLEAN },
-            readabilityNote: { type: Type.STRING },
-            vendorName: { type: Type.STRING },
-            vendorTaxId: { type: Type.STRING },
-            vendorEntityType: { type: Type.STRING },
-            vendorAddress: { type: Type.STRING },
-            receiptDate: { type: Type.STRING },
-            documentCategory: { type: Type.STRING },
-            description: { type: Type.STRING },
-            subtotal: { type: Type.NUMBER },
-            vatRate: { type: Type.NUMBER },
-            vatAmount: { type: Type.NUMBER },
-            whtRate: { type: Type.NUMBER },
-            totalAmount: { type: Type.NUMBER },
-            pageSummary: { type: Type.STRING },
-            unreadableFields: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
+    } else {
+      for (const p of cleanPages) {
+        contentParts.push({ text: `--- หน้าที่ ${p.pageNumber} ---` });
+        contentParts.push({
+          inlineData: {
+            mimeType: p.mimeType,
+            data: p.data,
           },
+        });
+      }
+      contentParts.push({ text: promptText });
+    }
+
+    const genConfig = {
+      systemInstruction:
+        'คุณคือผู้เชี่ยวชาญด้านบัญชีและภาษีอากรไทยของ บริษัท ใจกล้า ดิจิตอล จำกัด ที่สกัดข้อมูลจากใบเสร็จ สลิป และใบกำกับภาษีได้อย่างแม่นยำ ตรงไปตรงมา',
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          readable: { type: Type.BOOLEAN },
+          readabilityNote: { type: Type.STRING },
+          vendorName: { type: Type.STRING },
+          vendorTaxId: { type: Type.STRING },
+          vendorEntityType: { type: Type.STRING },
+          vendorAddress: { type: Type.STRING },
+          receiptDate: { type: Type.STRING },
+          documentCategory: { type: Type.STRING },
+          description: { type: Type.STRING },
+          subtotal: { type: Type.NUMBER },
+          vatRate: { type: Type.NUMBER },
+          vatAmount: { type: Type.NUMBER },
+          whtRate: { type: Type.NUMBER },
+          totalAmount: { type: Type.NUMBER },
+          pageSummary: { type: Type.STRING },
+          unreadableFields: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+          isFullTaxInvoice: { type: Type.BOOLEAN },
+          taxInvoiceNo: { type: Type.STRING },
+          buyerName: { type: Type.STRING },
+          buyerTaxId: { type: Type.STRING },
         },
       },
-    });
+    };
 
-    const parsed = parseGeminiJson(response.text ?? '{}');
+    let lastError: unknown = null;
+    let responseText = '';
+    let winningModel = '';
+
+    for (let mIdx = 0; mIdx < FALLBACK_MODELS.length; mIdx++) {
+      const modelName = FALLBACK_MODELS[mIdx];
+      const maxAttempts = mIdx === 0 ? 2 : 1;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        try {
+          const response = await ai.models.generateContent({
+            model: modelName,
+            contents: { parts: contentParts },
+            config: genConfig,
+          });
+          responseText = (response.text ?? '{}').trim();
+          winningModel = modelName;
+          lastError = null;
+          break;
+        } catch (err) {
+          lastError = err;
+          const msg = err instanceof Error ? err.message : String(err || '');
+          if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
+            res.status(403).json({
+              ok: false,
+              error: 'API Key ของ Gemini ไม่ถูกต้องหรือไม่มีสิทธิ์ใช้งาน กรุณาตรวจสอบค่า GEMINI_API_KEY ในระบบ',
+            });
+            return;
+          }
+          if (!isRetryableError(err) && !msg.includes('404') && !msg.includes('NOT_FOUND')) {
+            throw err;
+          }
+          if (attempt + 1 < maxAttempts) {
+            await sleep(750 * (attempt + 1));
+          }
+        }
+      }
+      if (!lastError && responseText) break;
+      if (mIdx + 1 < FALLBACK_MODELS.length) await sleep(350);
+    }
+
+    if (lastError && !responseText) {
+      throw lastError;
+    }
+
+    const parsed = parseGeminiJson(responseText);
     if (!parsed) {
       res.status(502).json({
         ok: false,
@@ -243,11 +343,17 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       vatAmount,
       whtRate,
       totalAmount,
-      pageCountScanned: cleanPages.length,
+      pageCountScanned,
       pageSummary: String(parsed.pageSummary || '').trim(),
       unreadableFields: Array.isArray(parsed.unreadableFields)
         ? parsed.unreadableFields.map((x) => String(x))
         : [],
+      isFullTaxInvoice: Boolean(parsed.isFullTaxInvoice),
+      taxInvoiceNo: String(parsed.taxInvoiceNo || '').trim(),
+      buyerName: String(parsed.buyerName || '').trim(),
+      buyerTaxId: String(parsed.buyerTaxId || '').replace(/\D/g, '').slice(0, 20),
+      extractMode,
+      extractedModel: winningModel || undefined,
     };
 
     res.status(200).json({ ok: true, data });
@@ -268,10 +374,10 @@ export default async function handler(req: VercelRequestLike, res: VercelRespons
       });
       return;
     }
-    if (msg.includes('NOT_FOUND') || msg.includes('404')) {
-      res.status(502).json({
+    if (msg.includes('503') || msg.toLowerCase().includes('unavailable') || msg.toLowerCase().includes('high demand')) {
+      res.status(503).json({
         ok: false,
-        error: 'โมเดลหรือปลายทาง AI ไม่พร้อมใช้งานในขณะนี้ กรุณากรอกข้อมูลด้านล่างด้วยตนเอง',
+        error: 'บริการ AI มีผู้ใช้งานหนาแน่นชั่วคราว (503) กรุณารอสักครู่แล้วกด "สแกนตรวจใหม่"',
       });
       return;
     }

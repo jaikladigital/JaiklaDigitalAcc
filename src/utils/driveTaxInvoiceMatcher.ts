@@ -194,14 +194,418 @@ export async function listDrivePdfFiles(
   return collected;
 }
 
+function isDrivePermissionError(msg?: string): boolean {
+  const lower = (msg || '').toLowerCase();
+  return (
+    lower.includes('โฟลเดอร์') ||
+    lower.includes('แชร์') ||
+    lower.includes('google drive') ||
+    lower.includes('drive file')
+  );
+}
+
+const THAI_MONTH_MAP: Record<string, string> = {
+  'ม.ค.': '01', 'มกราคม': '01', 'jan': '01', 'january': '01',
+  'ก.พ.': '02', 'กุมภาพันธ์': '02', 'feb': '02', 'february': '02',
+  'มี.ค.': '03', 'มีนาคม': '03', 'mar': '03', 'march': '03',
+  'เม.ย.': '04', 'เมษายน': '04', 'apr': '04', 'april': '04',
+  'พ.ค.': '05', 'พฤษภาคม': '05', 'may': '05',
+  'มิ.ย.': '06', 'มิถุนายน': '06', 'jun': '06', 'june': '06',
+  'ก.ค.': '07', 'กรกฎาคม': '07', 'jul': '07', 'july': '07',
+  'ส.ค.': '08', 'สิงหาคม': '08', 'aug': '08', 'august': '08',
+  'ก.ย.': '09', 'กันยายน': '09', 'sep': '09', 'sept': '09', 'september': '09',
+  'ต.ค.': '10', 'ตุลาคม': '10', 'oct': '10', 'october': '10',
+  'พ.ย.': '11', 'พฤศจิกายน': '11', 'nov': '11', 'november': '11',
+  'ธ.ค.': '12', 'ธันวาคม': '12', 'dec': '12', 'december': '12',
+};
+
+function roundMoney(n: number): number {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
+
+function parseMoneyNumber(raw?: string): number {
+  if (!raw) return 0;
+  const cleaned = raw.replace(/[,฿\s]/g, '');
+  const n = Number(cleaned);
+  return Number.isFinite(n) && n > 0 ? roundMoney(n) : 0;
+}
+
+function normalizeYearCe(rawYear: number): number {
+  if (rawYear > 2400) return rawYear - 543;
+  if (rawYear < 100) return rawYear >= 60 ? rawYear + 1957 : rawYear + 2000;
+  return rawYear;
+}
+
+function toIsoDate(year: number, month: number, day: number): string {
+  const y = normalizeYearCe(year);
+  if (y < 2000 || y > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return '';
+  return `${y}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function hasUsableBrowserPdfText(text: string): boolean {
+  const compact = text.replace(/\s+/g, ' ').trim();
+  if (compact.length < 100) return false;
+  const replacementCount = (compact.match(/\uFFFD/g) || []).length;
+  const puaCount = (compact.match(/[\uE000-\uF8FF]/g) || []).length;
+  if (replacementCount >= 3 || puaCount >= 4) return false;
+  return /(ภาษี|vat|invoice|receipt|total|amount|tax|บาท|รวม|เลขที่|บริษัท|จำกัด|การไฟฟ้า)/i.test(
+    compact
+  );
+}
+
+async function loadPdfJsInBrowser() {
+  const pdfjsLib = await import('pdfjs-dist');
+  if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+      'pdfjs-dist/build/pdf.worker.min.mjs',
+      import.meta.url
+    ).toString();
+  }
+  return pdfjsLib;
+}
+
+async function extractPdfTextInBrowser(
+  pdfBytes: ArrayBuffer
+): Promise<{ text: string; pageCount: number; usable: boolean }> {
+  try {
+    const pdfjsLib = await loadPdfJsInBrowser();
+    const loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice(0) });
+    const pdfDoc = await loadingTask.promise;
+    const totalPages = pdfDoc.numPages || 1;
+    const maxPages = Math.min(totalPages, 8);
+    const chunks: string[] = [];
+
+    for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+      const page = await pdfDoc.getPage(pageNum);
+      const content = await page.getTextContent();
+      const lines = new Map<number, Array<{ x: number; str: string }>>();
+
+      for (const rawItem of content.items as Array<{
+        str?: string;
+        transform?: number[];
+      }>) {
+        if (!rawItem || typeof rawItem.str !== 'string') continue;
+        const s = rawItem.str.trim();
+        if (!s) continue;
+        const x = Array.isArray(rawItem.transform) ? rawItem.transform[4] || 0 : 0;
+        const y = Array.isArray(rawItem.transform) ? rawItem.transform[5] || 0 : 0;
+        const bucketY = Math.round(y / 3) * 3;
+        const bucket = lines.get(bucketY) || [];
+        bucket.push({ x, str: s });
+        lines.set(bucketY, bucket);
+      }
+
+      const orderedLines = Array.from(lines.entries())
+        .sort((a, b) => b[0] - a[0])
+        .map(([, items]) =>
+          items
+            .sort((a, b) => a.x - b.x)
+            .map((i) => i.str)
+            .join(' ')
+        );
+      if (orderedLines.length > 0) {
+        chunks.push(`--- PAGE ${pageNum} ---\n${orderedLines.join('\n')}`);
+      }
+    }
+
+    await loadingTask.destroy().catch(() => {});
+    const fullText = chunks.join('\n\n').slice(0, 18000);
+    return {
+      text: fullText,
+      pageCount: totalPages,
+      usable: hasUsableBrowserPdfText(fullText),
+    };
+  } catch {
+    return { text: '', pageCount: 1, usable: false };
+  }
+}
+
+async function renderPdfPagesInBrowser(
+  pdfBytes: ArrayBuffer
+): Promise<Array<{ dataUrl: string; mimeType: string; pageNumber: number }>> {
+  try {
+    const pdfjsLib = await loadPdfJsInBrowser();
+    const loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice(0) });
+    const pdfDoc = await loadingTask.promise;
+    const maxPages = Math.min(pdfDoc.numPages || 1, 4);
+    const pages: Array<{ dataUrl: string; mimeType: string; pageNumber: number }> = [];
+
+    for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+      const page = await pdfDoc.getPage(pageNum);
+      const baseViewport = page.getViewport({ scale: 1 });
+      const maxDim = 1400;
+      const scale = Math.min(2, maxDim / Math.max(baseViewport.width || 1, baseViewport.height || 1));
+      const viewport = page.getViewport({ scale });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+      pages.push({
+        dataUrl: canvas.toDataURL('image/jpeg', 0.8),
+        mimeType: 'image/jpeg',
+        pageNumber: pageNum,
+      });
+    }
+
+    await loadingTask.destroy().catch(() => {});
+    return pages;
+  } catch {
+    return [];
+  }
+}
+
 /**
- * Calls server-side proxy to download PDF bytes from Google Drive via Bearer token
- * and extract structured Thai tax invoice metadata using Gemini.
+ * Deterministic Tier-3 fallback parser for Thai digital e-Tax PDFs (e.g. EGAT, utilities, corporate PDFs)
+ * when both server-side Drive extraction and AI OCR endpoints are temporarily unavailable.
+ */
+function parseThaiTaxInvoiceTextLocally(
+  rawText: string,
+  fileName: string,
+  pageCount: number,
+  companyTaxId?: string
+): ReceiptOcrData | null {
+  const cleanCompanyTaxId = normalizeDigits(companyTaxId || '0105562067888');
+  const text = rawText.replace(/\r/g, '');
+  const lines = text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // 1. Collect all 13-digit Thai Tax IDs (allowing dashes/spaces)
+  const taxMatches = text.match(/(?<!\d)\d[\d\s-]{11,18}\d(?!\d)/g) || [];
+  const taxIds: string[] = [];
+  for (const m of taxMatches) {
+    const digits = m.replace(/\D/g, '');
+    if (digits.length === 13 && !taxIds.includes(digits)) {
+      taxIds.push(digits);
+    }
+  }
+
+  let buyerTaxId = '';
+  let vendorTaxId = '';
+  if (taxIds.includes(cleanCompanyTaxId)) {
+    buyerTaxId = cleanCompanyTaxId;
+    vendorTaxId = taxIds.find((id) => id !== cleanCompanyTaxId) || '';
+  } else if (taxIds.length >= 2) {
+    vendorTaxId = taxIds[0];
+    buyerTaxId = taxIds[1];
+  } else if (taxIds.length === 1) {
+    vendorTaxId = taxIds[0];
+  }
+
+  // 2. Buyer name
+  const mentionsJaikla = /ใจกล้า|jaikla/i.test(text);
+  const buyerName = mentionsJaikla ? 'บริษัท ใจกล้า ดิจิตอล จำกัด' : '';
+
+  // 3. Vendor name (known issuers first, then corporate lines excluding buyer)
+  let vendorName = '';
+  let vendorEntityType: 'corporate' | 'individual' | 'unknown' = 'unknown';
+  if (/การไฟฟ้าฝ่ายผลิตแห่งประเทศไทย|\bEGAT\b|กฟผ\./i.test(text) || /^EGAT_/i.test(fileName)) {
+    vendorName = 'การไฟฟ้าฝ่ายผลิตแห่งประเทศไทย';
+    vendorEntityType = 'corporate';
+  } else if (/การไฟฟ้านครหลวง|\bMEA\b/i.test(text)) {
+    vendorName = 'การไฟฟ้านครหลวง';
+    vendorEntityType = 'corporate';
+  } else if (/การไฟฟ้าส่วนภูมิภาค|\bPEA\b/i.test(text)) {
+    vendorName = 'การไฟฟ้าส่วนภูมิภาค';
+    vendorEntityType = 'corporate';
+  } else if (/การประปานครหลวง|\bMWA\b/i.test(text)) {
+    vendorName = 'การประปานครหลวง';
+    vendorEntityType = 'corporate';
+  } else if (/การประปาส่วนภูมิภาค|\bPWA\b/i.test(text)) {
+    vendorName = 'การประปาส่วนภูมิภาค';
+    vendorEntityType = 'corporate';
+  } else {
+    for (const line of lines.slice(0, 25)) {
+      if (/ใจกล้า|jaikla/i.test(line)) continue;
+      if (/(บริษัท|บมจ\.?|ห้างหุ้นส่วนจำกัด|หจก\.?|จำกัด\s*\(มหาชน\)|co\.?,?\s*ltd)/i.test(line)) {
+        vendorName = line.replace(/^(ผู้ขาย|ชื่อผู้ประกอบการ|seller|vendor)\s*[:：]?\s*/i, '').slice(0, 140);
+        vendorEntityType = 'corporate';
+        break;
+      }
+    }
+  }
+
+  // 4. Tax Invoice Number
+  let taxInvoiceNo = '';
+  const invPatterns = [
+    /(?:เลขที่ใบกำกับภาษี|เลขที่ใบกำกับ|เลขที่เอกสาร|tax\s*invoice\s*(?:no\.?|number|#)|invoice\s*(?:no\.?|number|#)|receipt\s*(?:no\.?|#))\s*[:：.]?\s*([A-Z0-9][A-Z0-9\-/]{4,35})/i,
+    /(?:เลขที่|no\.)\s*[:：]?\s*([0-9]{4,}[A-Z0-9\-/]*)/i,
+  ];
+  for (const pat of invPatterns) {
+    const m = pat.exec(text);
+    if (m?.[1] && !/^(page|of|date|branch|tax|id)/i.test(m[1])) {
+      taxInvoiceNo = m[1].trim();
+      break;
+    }
+  }
+  if (!taxInvoiceNo) {
+    const fnMatch = /^EGAT_([A-Za-z0-9-]{6,32})\.pdf$/i.exec(fileName);
+    if (fnMatch?.[1]) taxInvoiceNo = fnMatch[1];
+  }
+
+  // 5. Receipt date (prefer date near วันที่ / Date label, fallback to first valid date)
+  let receiptDate = '';
+  const isoMatch = /\b(20\d{2})-(\d{2})-(\d{2})\b/.exec(text);
+  const extractDateFromStr = (segment: string): string => {
+    const dmy = /\b(\d{1,2})\s*[/-]\s*(\d{1,2})\s*[/-]\s*(\d{2,4})\b/.exec(segment);
+    if (dmy) {
+      return toIsoDate(Number(dmy[3]), Number(dmy[2]), Number(dmy[1]));
+    }
+    const thai =
+      /(\d{1,2})\s*(ม\.ค\.|มกราคม|ก\.พ\.|กุมภาพันธ์|มี\.ค\.|มีนาคม|เม\.ย\.|เมษายน|พ\.ค\.|พฤษภาคม|มิ\.ย\.|มิถุนายน|ก\.ค\.|กรกฎาคม|ส\.ค\.|สิงหาคม|ก\.ย\.|กันยายน|ต\.ค\.|ตุลาคม|พ\.ย\.|พฤศจิกายน|ธ\.ค\.|ธันวาคม|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|january|february|march|april|june|july|august|september|october|november|december)\.?\s*(\d{2,4})/i.exec(
+        segment
+      );
+    if (thai) {
+      const mStr = THAI_MONTH_MAP[thai[2].toLowerCase()];
+      if (mStr) return toIsoDate(Number(thai[3]), Number(mStr), Number(thai[1]));
+    }
+    return '';
+  };
+
+  for (const line of lines) {
+    if (/(วันที่|ออกให้ ณ|date)/i.test(line)) {
+      const d = extractDateFromStr(line);
+      if (d) {
+        receiptDate = d;
+        break;
+      }
+    }
+  }
+  if (!receiptDate) receiptDate = extractDateFromStr(text);
+  if (!receiptDate && isoMatch) {
+    receiptDate = toIsoDate(Number(isoMatch[1]), Number(isoMatch[2]), Number(isoMatch[3]));
+  }
+
+  // 6. Currency totals (subtotal, VAT, grand total)
+  const moneyToken = '([0-9]{1,3}(?:,[0-9]{3})*\\.[0-9]{2}|[0-9]+\\.[0-9]{2})';
+  const findAmountByLabels = (labels: RegExp): number => {
+    const candidates: number[] = [];
+    for (const line of lines) {
+      if (!labels.test(line)) continue;
+      const re = new RegExp(moneyToken, 'g');
+      const matches = line.match(re);
+      if (matches && matches.length > 0) {
+        const val = parseMoneyNumber(matches[matches.length - 1]);
+        if (val > 0) candidates.push(val);
+      }
+    }
+    return candidates.length > 0 ? candidates[candidates.length - 1] : 0;
+  };
+
+  let totalAmount = findAmountByLabels(
+    /(รวมเงินทั้งสิ้น|จำนวนเงินรวมทั้งสิ้น|ยอดรวมสุทธิ|ยอดชำระสุทธิ|รวมสุทธิ|grand\s*total|total\s*amount|net\s*total|amount\s*due|จำนวนเงินที่ต้องชำระ)/i
+  );
+  let vatAmount = findAmountByLabels(
+    /(ภาษีมูลค่าเพิ่ม|value\s*added\s*tax|\bvat\s*7\s*%|\bvat\s*\(7%\))/i
+  );
+  let subtotal = findAmountByLabels(
+    /(รวมมูลค่าสินค้า|มูลค่าสินค้า\/บริการ|มูลค่าก่อนภาษี|ราคาก่อนภาษี|รวมเป็นเงิน|sub\s*total|amount\s*before\s*vat|total\s*before\s*tax)/i
+  );
+
+  // If grand total not labeled specifically, pick largest plausible money amount from bottom lines
+  if (totalAmount === 0) {
+    const allMoney: number[] = [];
+    const re = new RegExp(moneyToken, 'g');
+    for (const m of text.matchAll(re)) {
+      const val = parseMoneyNumber(m[1]);
+      if (val > 0 && val < 50_000_000) allMoney.push(val);
+    }
+    if (allMoney.length > 0) {
+      totalAmount = Math.max(...allMoney);
+    }
+  }
+
+  const mentionsVat7 = /(vat\s*7|7\s*%|ภาษีมูลค่าเพิ่ม\s*7)/i.test(text);
+  if (totalAmount > 0 && vatAmount > 0 && subtotal === 0) {
+    const diff = roundMoney(totalAmount - vatAmount);
+    if (diff > 0) subtotal = diff;
+  } else if (totalAmount > 0 && subtotal > 0 && vatAmount === 0 && totalAmount > subtotal) {
+    vatAmount = roundMoney(totalAmount - subtotal);
+  } else if (subtotal > 0 && vatAmount > 0 && totalAmount === 0) {
+    totalAmount = roundMoney(subtotal + vatAmount);
+  } else if (totalAmount > 0 && vatAmount === 0 && mentionsVat7) {
+    vatAmount = roundMoney(totalAmount - totalAmount / 1.07);
+    subtotal = roundMoney(totalAmount - vatAmount);
+  }
+
+  const vatRate =
+    vatAmount > 0 && (mentionsVat7 || (subtotal > 0 && Math.abs(vatAmount / subtotal - 0.07) < 0.015))
+      ? 7
+      : vatAmount > 0
+        ? 7
+        : 0;
+
+  if (totalAmount <= 0 && !vendorTaxId && !taxInvoiceNo) {
+    return null;
+  }
+
+  const mentionsTaxInvoice = /ใบกำกับภาษี|tax\s*invoice/i.test(text);
+  const isFullTaxInvoice = Boolean(
+    mentionsTaxInvoice && taxInvoiceNo && (vendorTaxId || vendorName) && (buyerTaxId || buyerName)
+  );
+
+  const unreadableFields: string[] = [];
+  if (!vendorName) unreadableFields.push('vendorName');
+  if (!vendorTaxId) unreadableFields.push('vendorTaxId');
+  if (!receiptDate) unreadableFields.push('receiptDate');
+  if (totalAmount <= 0) unreadableFields.push('amount');
+
+  const description = vendorName.includes('การไฟฟ้า')
+    ? `ค่าไฟฟ้า / บริการ (${vendorName})${taxInvoiceNo ? ` เลขที่ ${taxInvoiceNo}` : ''}`
+    : taxInvoiceNo
+      ? `ใบกำกับภาษีเลขที่ ${taxInvoiceNo}`
+      : `เอกสารภาษีจาก ${fileName}`;
+
+  return {
+    readable: totalAmount > 0 || Boolean(vendorTaxId),
+    readabilityNote:
+      'อ่านข้อมูลโดยตรงจากข้อความในไฟล์ PDF (โหมดสำรองอัตโนมัติ โปรดตรวจทานก่อนเชื่อมโยง)',
+    vendorName,
+    vendorTaxId,
+    vendorEntityType,
+    vendorAddress: '',
+    receiptDate,
+    documentCategory: vendorName.includes('การไฟฟ้า') ? 'ค่าสาธารณูปโภค' : 'ค่าใช้จ่ายทั่วไป',
+    description: clampString(description, 200),
+    subtotal,
+    vatRate,
+    vatAmount,
+    whtRate: 0,
+    totalAmount,
+    pageCountScanned: pageCount,
+    pageSummary: `สกัดข้อความในเบราว์เซอร์ ${pageCount} หน้า (โหมดสำรอง)`,
+    unreadableFields,
+    isFullTaxInvoice,
+    taxInvoiceNo,
+    buyerName,
+    buyerTaxId,
+    extractMode: 'text',
+    extractedModel: 'local-pdf-parser',
+  };
+}
+
+/**
+ * 3-tier resilient PDF tax invoice extractor:
+ * 1) Server proxy `POST /api/drive-extract-pdf` (Express or Vercel Serverless)
+ * 2) Browser Google Drive download + `pdfjs-dist` text/canvas → `POST /api/extract-receipt`
+ * 3) Zero-AI local deterministic Thai e-Tax PDF text parser fallback
  */
 export async function extractDrivePdfWithAi(
-  file: Pick<DriveFileItem, 'id' | 'mimeType'>,
-  accessToken: string
+  file: Pick<DriveFileItem, 'id' | 'mimeType'> & { name?: string },
+  accessToken: string,
+  companyTaxId?: string
 ): Promise<{ ok: boolean; data?: ReceiptOcrData; error?: string; status?: number }> {
+  let tier1Error = '';
+  let tier1Status: number | undefined;
+
+  // --- Tier 1: Server-side Drive PDF Extraction ---
   try {
     const res = await fetch('/api/drive-extract-pdf', {
       method: 'POST',
@@ -221,21 +625,152 @@ export async function extractDrivePdfWithAi(
       error?: string;
     };
 
-    if (!res.ok || !json.ok || !json.data) {
+    if (res.ok && json.ok && json.data) {
+      return { ok: true, data: json.data };
+    }
+
+    tier1Status = res.status;
+    tier1Error = json.error || `สแกนไฟล์ PDF ไม่สำเร็จ (HTTP ${res.status})`;
+
+    // Do not retry real auth/validation/size errors or explicit Drive folder permission errors
+    if (res.status === 401 || res.status === 400 || res.status === 413) {
+      return { ok: false, error: tier1Error, status: res.status };
+    }
+    if (res.status === 403 && isDrivePermissionError(tier1Error)) {
+      return { ok: false, error: tier1Error, status: res.status };
+    }
+  } catch (err) {
+    tier1Error =
+      err instanceof Error ? err.message : 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์สแกน PDF ได้';
+  }
+
+  // --- Tier 2: Browser Direct Drive Download + pdfjs-dist → /api/extract-receipt ---
+  let pdfBytes: ArrayBuffer | null = null;
+  try {
+    const dlUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+      file.id
+    )}?alt=media&supportsAllDrives=true`;
+    const dlRes = await fetch(dlUrl, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    if (dlRes.status === 401) {
       return {
         ok: false,
-        error: json.error || `สแกนไฟล์ PDF ไม่สำเร็จ (HTTP ${res.status})`,
-        status: res.status,
+        status: 401,
+        error: 'สิทธิ์การเชื่อมต่อ Google Drive หมดอายุ กรุณากดเชื่อมต่อใหม่',
+      };
+    }
+    if (dlRes.status === 403 || dlRes.status === 404) {
+      return {
+        ok: false,
+        status: dlRes.status,
+        error: 'ไม่สามารถดาวน์โหลดไฟล์ PDF จาก Google Drive ได้ กรุณาตรวจสอบสิทธิ์การเข้าถึงไฟล์',
+      };
+    }
+    if (!dlRes.ok) {
+      return {
+        ok: false,
+        status: tier1Status || dlRes.status,
+        error: tier1Error || `ดาวน์โหลดไฟล์จาก Google Drive ไม่สำเร็จ (HTTP ${dlRes.status})`,
       };
     }
 
-    return { ok: true, data: json.data };
-  } catch (err) {
+    const buf = await dlRes.arrayBuffer();
+    if (buf.byteLength === 0) {
+      return { ok: false, status: 400, error: 'ไฟล์ PDF ว่างเปล่า ไม่สามารถอ่านได้' };
+    }
+    if (buf.byteLength > 18 * 1024 * 1024) {
+      return {
+        ok: false,
+        status: 413,
+        error: 'ไฟล์ PDF มีขนาดใหญ่เกิน 18 MB ไม่สามารถสแกนอัตโนมัติได้',
+      };
+    }
+    pdfBytes = buf;
+  } catch {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์สแกน PDF ได้',
+      status: tier1Status,
+      error: tier1Error || 'ไม่สามารถดาวน์โหลดไฟล์ PDF เพื่อสแกนสำรองได้',
     };
   }
+
+  const textResult = await extractPdfTextInBrowser(pdfBytes);
+
+  // 2a. If embedded digital text is usable, send compact text payload to /api/extract-receipt
+  if (textResult.usable) {
+    try {
+      const extRes = await fetch('/api/extract-receipt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rawText: textResult.text,
+          pageCount: textResult.pageCount,
+        }),
+      });
+      const extJson = (await extRes.json().catch(() => ({}))) as {
+        ok?: boolean;
+        data?: ReceiptOcrData;
+        error?: string;
+      };
+      if (extRes.ok && extJson.ok && extJson.data) {
+        return { ok: true, data: extJson.data };
+      }
+    } catch {
+      // Fall through to Tier 3 local parser
+    }
+
+    // --- Tier 3: Zero-AI Local Deterministic Thai e-Tax PDF Parser ---
+    const localParsed = parseThaiTaxInvoiceTextLocally(
+      textResult.text,
+      file.name || `${file.id}.pdf`,
+      textResult.pageCount,
+      companyTaxId
+    );
+    if (localParsed) {
+      return { ok: true, data: localParsed };
+    }
+  }
+
+  // 2b. Image-based scanned PDF fallback: render pages to JPEG and send to /api/extract-receipt
+  const renderedPages = await renderPdfPagesInBrowser(pdfBytes);
+  if (renderedPages.length > 0) {
+    try {
+      const extRes = await fetch('/api/extract-receipt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pages: renderedPages }),
+      });
+      const extJson = (await extRes.json().catch(() => ({}))) as {
+        ok?: boolean;
+        data?: ReceiptOcrData;
+        error?: string;
+      };
+      if (extRes.ok && extJson.ok && extJson.data) {
+        return { ok: true, data: extJson.data };
+      }
+      return {
+        ok: false,
+        status: extRes.status,
+        error: extJson.error || tier1Error || `สแกนไฟล์ PDF ไม่สำเร็จ (HTTP ${extRes.status})`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: tier1Status,
+        error:
+          tier1Error ||
+          (err instanceof Error ? err.message : 'ไม่สามารถเชื่อมต่อบริการสแกน OCR สำรองได้'),
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    status: tier1Status,
+    error: tier1Error || 'ไม่สามารถอ่านข้อมูลจากไฟล์ PDF นี้ได้ กรุณาลองใหม่อีกครั้ง',
+  };
 }
 
 export function normalizeThaiCompanyText(raw?: string): string {
