@@ -2617,7 +2617,6 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
           teamUids={teamUids}
           onCreateExpenseFromPdf={handleCreateExpenseFromDrivePdf}
           onEditExpense={(exp) => {
-            setSubTab('list');
             openEditExpense(exp);
           }}
         />
