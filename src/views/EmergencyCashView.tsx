@@ -138,6 +138,7 @@ import {
   DEFAULT_EMERGENCY_GROUP_OPTIONS,
   DEFAULT_URGENT_GROUP_OPTIONS,
   LedgerFilterGroupBar,
+  LedgerGroupAlertItem,
   LedgerGroupHeaderContent,
 } from '../components/LedgerFilterGroupBar';
 import {
@@ -2048,6 +2049,22 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
               groupedUrgentRequests.map((group) => {
                 const isCollapsed =
                   urgentGroupBy !== 'none' && Boolean(collapsedUrgentGroups[group.key]);
+                const urgentGroupAlerts: LedgerGroupAlertItem[] = (() => {
+                  let broken = 0;
+                  let missingPic = 0;
+                  for (const item of group.items) {
+                    if (expenses.length > 0 && hasBrokenExpenseLink(item, expenses)) broken += 1;
+                    if (!item.receiptUrl) missingPic += 1;
+                  }
+                  const list: LedgerGroupAlertItem[] = [];
+                  if (broken > 0) {
+                    list.push({ id: 'broken_link', label: 'ลิงก์บัญชีขาด', count: broken, tone: 'rose' });
+                  }
+                  if (missingPic > 0) {
+                    list.push({ id: 'missing_pic', label: 'ไม่มีรูปบิล', count: missingPic, tone: 'slate' });
+                  }
+                  return list;
+                })();
                 return (
                   <div key={group.key} className="space-y-2.5">
                     {urgentGroupBy !== 'none' && (
@@ -2060,6 +2077,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                           pendingCount={group.pendingCount}
                           pendingAmount={group.pendingAmount}
                           pendingLabel="รอตรวจ"
+                          alerts={urgentGroupAlerts}
                           collapsed={isCollapsed}
                           onToggle={() =>
                             setCollapsedUrgentGroups((prev) => ({
@@ -2306,6 +2324,22 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                   groupedUrgentRequests.map((group) => {
                     const isCollapsed =
                       urgentGroupBy !== 'none' && Boolean(collapsedUrgentGroups[group.key]);
+                    const urgentGroupAlerts: LedgerGroupAlertItem[] = (() => {
+                      let broken = 0;
+                      let missingPic = 0;
+                      for (const item of group.items) {
+                        if (expenses.length > 0 && hasBrokenExpenseLink(item, expenses)) broken += 1;
+                        if (!item.receiptUrl) missingPic += 1;
+                      }
+                      const list: LedgerGroupAlertItem[] = [];
+                      if (broken > 0) {
+                        list.push({ id: 'broken_link', label: 'ลิงก์บัญชีขาด', count: broken, tone: 'rose' });
+                      }
+                      if (missingPic > 0) {
+                        list.push({ id: 'missing_pic', label: 'ไม่มีรูปบิล', count: missingPic, tone: 'slate' });
+                      }
+                      return list;
+                    })();
                     return (
                       <React.Fragment key={group.key}>
                         {urgentGroupBy !== 'none' && (
@@ -2319,6 +2353,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                                 pendingCount={group.pendingCount}
                                 pendingAmount={group.pendingAmount}
                                 pendingLabel="รอตรวจ"
+                                alerts={urgentGroupAlerts}
                                 collapsed={isCollapsed}
                                 onToggle={() =>
                                   setCollapsedUrgentGroups((prev) => ({
@@ -2753,6 +2788,33 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
             groupedEmergencyExpenses.map((group) => {
               const isCollapsed =
                 groupBy !== 'none' && Boolean(collapsedExpenseGroups[group.key]);
+              const expGroupAlerts: LedgerGroupAlertItem[] = (() => {
+                let nonDed = 0;
+                let nonDedAmt = 0;
+                let missingPic = 0;
+                for (const item of group.items) {
+                  const vb = resolveExpenseVatBreakdown(item);
+                  if (vb.treatment === 'non_deductible') {
+                    nonDed += 1;
+                    nonDedAmt += vb.nonDeductibleVat;
+                  }
+                  if (!item.receiptUrl && !item.scanFileUrl) missingPic += 1;
+                }
+                const list: LedgerGroupAlertItem[] = [];
+                if (nonDed > 0) {
+                  list.push({
+                    id: 'non_deductible_vat',
+                    label: 'VAT ต้องห้าม',
+                    count: nonDed,
+                    amount: nonDedAmt,
+                    tone: 'amber',
+                  });
+                }
+                if (missingPic > 0) {
+                  list.push({ id: 'missing_pic', label: 'ขาดหลักฐาน', count: missingPic, tone: 'slate' });
+                }
+                return list;
+              })();
               return (
                 <React.Fragment key={group.key}>
                   {groupBy !== 'none' && (
@@ -2765,6 +2827,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                         pendingCount={group.pendingCount}
                         pendingAmount={group.pendingAmount}
                         pendingLabel="รอจ่ายคืน"
+                        alerts={expGroupAlerts}
                         collapsed={isCollapsed}
                         onToggle={() =>
                           setCollapsedExpenseGroups((prev) => ({
@@ -3004,6 +3067,33 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                 groupedEmergencyExpenses.map((group) => {
                   const isCollapsed =
                     groupBy !== 'none' && Boolean(collapsedExpenseGroups[group.key]);
+                  const expGroupAlerts: LedgerGroupAlertItem[] = (() => {
+                    let nonDed = 0;
+                    let nonDedAmt = 0;
+                    let missingPic = 0;
+                    for (const item of group.items) {
+                      const vb = resolveExpenseVatBreakdown(item);
+                      if (vb.treatment === 'non_deductible') {
+                        nonDed += 1;
+                        nonDedAmt += vb.nonDeductibleVat;
+                      }
+                      if (!item.receiptUrl && !item.scanFileUrl) missingPic += 1;
+                    }
+                    const list: LedgerGroupAlertItem[] = [];
+                    if (nonDed > 0) {
+                      list.push({
+                        id: 'non_deductible_vat',
+                        label: 'VAT ต้องห้าม',
+                        count: nonDed,
+                        amount: nonDedAmt,
+                        tone: 'amber',
+                      });
+                    }
+                    if (missingPic > 0) {
+                      list.push({ id: 'missing_pic', label: 'ขาดหลักฐาน', count: missingPic, tone: 'slate' });
+                    }
+                    return list;
+                  })();
                   return (
                     <React.Fragment key={group.key}>
                       {groupBy !== 'none' && (
@@ -3017,6 +3107,7 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                               pendingCount={group.pendingCount}
                               pendingAmount={group.pendingAmount}
                               pendingLabel="รอจ่ายคืน"
+                              alerts={expGroupAlerts}
                               collapsed={isCollapsed}
                               onToggle={() =>
                                 setCollapsedExpenseGroups((prev) => ({

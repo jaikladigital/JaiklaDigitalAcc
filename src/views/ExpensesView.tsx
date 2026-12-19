@@ -133,6 +133,7 @@ import {
 import {
   DEFAULT_EXPENSES_GROUP_OPTIONS,
   LedgerFilterGroupBar,
+  LedgerGroupAlertItem,
   LedgerGroupHeaderContent,
 } from '../components/LedgerFilterGroupBar';
 import {
@@ -162,6 +163,89 @@ interface ExpensesViewProps {
   urgentRequests?: UrgentExpenseRequest[];
   driveTaxInvoices?: DriveTaxInvoiceRecord[];
   onOpenEmergencyTab?: () => void;
+}
+
+function buildExpenseGroupAlerts(
+  items: Expense[],
+  suppliers: Supplier[]
+): LedgerGroupAlertItem[] {
+  let nonDeductibleCount = 0;
+  let nonDeductibleVatTotal = 0;
+  let vatIssueCount = 0;
+  let vatHintCount = 0;
+  let whtPendingCount = 0;
+  let missingReceiptCount = 0;
+
+  for (const item of items) {
+    const vb = resolveExpenseVatBreakdown(item);
+    if (vb.treatment === 'non_deductible') {
+      nonDeductibleCount += 1;
+      nonDeductibleVatTotal += vb.nonDeductibleVat;
+    }
+    const vatAudit = auditExpenseVat(item);
+    if (vatAudit.issues.length > 0) {
+      vatIssueCount += 1;
+    } else if (vatAudit.hints.length > 0 && vb.treatment === 'deductible') {
+      vatHintCount += 1;
+    }
+    if (item.whtAmount > 0) {
+      const whtAudit = auditExpenseWht(item, suppliers);
+      if (!item.wht50TawiIssued || whtAudit.issues.length > 0) {
+        whtPendingCount += 1;
+      }
+    }
+    if (!item.receiptUrl && !item.scanFileUrl) {
+      missingReceiptCount += 1;
+    }
+  }
+
+  const alerts: LedgerGroupAlertItem[] = [];
+  if (nonDeductibleCount > 0) {
+    alerts.push({
+      id: 'non_deductible_vat',
+      label: 'VAT ต้องห้าม',
+      count: nonDeductibleCount,
+      amount: nonDeductibleVatTotal,
+      tone: 'amber',
+      title: `พบ VAT ต้องห้าม ${nonDeductibleCount} รายการ (รวม ฿${formatTHB(nonDeductibleVatTotal)} เคลม ภ.พ.30 ไม่ได้)`,
+    });
+  }
+  if (vatIssueCount > 0) {
+    alerts.push({
+      id: 'vat_issues',
+      label: 'VAT ต้องตรวจ',
+      count: vatIssueCount,
+      tone: 'rose',
+      title: `พบข้อควรตรวจสอบใบกำกับภาษี/เลขผู้เสียภาษี 13 หลัก ${vatIssueCount} รายการ`,
+    });
+  } else if (vatHintCount > 0) {
+    alerts.push({
+      id: 'vat_hints',
+      label: 'VAT เฝ้าระวัง',
+      count: vatHintCount,
+      tone: 'amber',
+      title: `มีรายการเคลม VAT ที่ควรตรวจลักษณะค่าใช้จ่ายอีกครั้ง ${vatHintCount} รายการ`,
+    });
+  }
+  if (whtPendingCount > 0) {
+    alerts.push({
+      id: 'wht_pending',
+      label: '50 ทวิ / WHT',
+      count: whtPendingCount,
+      tone: 'blue',
+      title: `พบรายการหัก ณ ที่จ่ายที่ยังไม่ออก 50 ทวิ หรือข้อมูลไม่ครบ ${whtPendingCount} รายการ`,
+    });
+  }
+  if (missingReceiptCount > 0) {
+    alerts.push({
+      id: 'missing_receipt',
+      label: 'ขาดหลักฐาน',
+      count: missingReceiptCount,
+      tone: 'slate',
+      title: `ยังไม่มีรูปใบเสร็จ/ไฟล์สแกนแนบ ${missingReceiptCount} รายการ`,
+    });
+  }
+  return alerts;
 }
 
 export const ExpensesView: React.FC<ExpensesViewProps> = ({
@@ -1454,6 +1538,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
               ) : (
                 groupedExpenses.map((group) => {
                   const isCollapsed = groupBy !== 'none' && Boolean(collapsedGroups[group.key]);
+                  const groupAlerts = buildExpenseGroupAlerts(group.items, suppliers);
                   return (
                     <React.Fragment key={group.key}>
                       {groupBy !== 'none' && (
@@ -1463,6 +1548,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                             title={group.title}
                             itemCount={group.items.length}
                             totalNet={group.totalNet}
+                            alerts={groupAlerts}
                             collapsed={isCollapsed}
                             onToggle={() =>
                               setCollapsedGroups((prev) => ({
@@ -1703,6 +1789,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                   ) : (
                     groupedExpenses.map((group) => {
                       const isCollapsed = groupBy !== 'none' && Boolean(collapsedGroups[group.key]);
+                      const groupAlerts = buildExpenseGroupAlerts(group.items, suppliers);
                       return (
                         <React.Fragment key={group.key}>
                           {groupBy !== 'none' && (
@@ -1713,6 +1800,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                                   title={group.title}
                                   itemCount={group.items.length}
                                   totalNet={group.totalNet}
+                                  alerts={groupAlerts}
                                   collapsed={isCollapsed}
                                   onToggle={() =>
                                     setCollapsedGroups((prev) => ({

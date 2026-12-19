@@ -1,10 +1,12 @@
 import React, { useId } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowDownUp,
   Calendar,
   ChevronDown,
   ChevronRight,
+  Clock,
   FileSpreadsheet,
   FolderKanban,
   Layers,
@@ -496,6 +498,15 @@ export const LedgerFilterGroupBar: React.FC<LedgerFilterGroupBarProps> = ({
   );
 };
 
+export interface LedgerGroupAlertItem {
+  id: string;
+  label: string;
+  count: number;
+  amount?: number;
+  tone: 'amber' | 'rose' | 'blue' | 'slate';
+  title?: string;
+}
+
 interface LedgerGroupHeaderContentProps {
   groupBy: LedgerGroupByOption;
   title: string;
@@ -504,9 +515,36 @@ interface LedgerGroupHeaderContentProps {
   pendingCount?: number;
   pendingAmount?: number;
   pendingLabel?: string;
+  alerts?: LedgerGroupAlertItem[];
   collapsed: boolean;
   onToggle: () => void;
 }
+
+const ALERT_TONE_CLS: Record<
+  LedgerGroupAlertItem['tone'],
+  { wrap: string; badge: string; icon: string }
+> = {
+  amber: {
+    wrap: 'bg-amber-50 border-amber-300 text-amber-950',
+    badge: 'bg-amber-500 text-white',
+    icon: 'text-amber-600',
+  },
+  rose: {
+    wrap: 'bg-rose-50 border-rose-300 text-rose-950',
+    badge: 'bg-rose-600 text-white',
+    icon: 'text-rose-600',
+  },
+  blue: {
+    wrap: 'bg-blue-50 border-blue-300 text-blue-950',
+    badge: 'bg-blue-600 text-white',
+    icon: 'text-blue-600',
+  },
+  slate: {
+    wrap: 'bg-slate-200/70 border-slate-300 text-slate-800',
+    badge: 'bg-slate-700 text-white',
+    icon: 'text-slate-600',
+  },
+};
 
 export const LedgerGroupHeaderContent: React.FC<LedgerGroupHeaderContentProps> = ({
   groupBy,
@@ -516,6 +554,7 @@ export const LedgerGroupHeaderContent: React.FC<LedgerGroupHeaderContentProps> =
   pendingCount = 0,
   pendingAmount = 0,
   pendingLabel = 'รอตรวจสอบ',
+  alerts = [],
   collapsed,
   onToggle,
 }) => {
@@ -530,6 +569,8 @@ export const LedgerGroupHeaderContent: React.FC<LedgerGroupHeaderContentProps> =
             ? FolderKanban
             : Calendar;
 
+  const visibleAlerts = alerts.filter((a) => a.count > 0);
+
   return (
     <button
       type="button"
@@ -537,24 +578,66 @@ export const LedgerGroupHeaderContent: React.FC<LedgerGroupHeaderContentProps> =
       aria-expanded={!collapsed}
       className="w-full flex flex-wrap items-center justify-between gap-2 text-left py-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded"
     >
-      <div className="flex items-center gap-2 min-w-0">
-        {collapsed ? (
-          <ChevronRight className="w-4 h-4 text-slate-600 shrink-0" />
-        ) : (
-          <ChevronDown className="w-4 h-4 text-slate-600 shrink-0" />
-        )}
-        <IconComp className="w-4 h-4 text-slate-700 shrink-0" />
-        <span className="font-bold text-slate-900 text-xs sm:text-sm truncate">{title}</span>
-        <span className="text-xs text-slate-500 font-mono-num whitespace-nowrap">
-          · {itemCount} รายการ
-        </span>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
+          {collapsed ? (
+            <ChevronRight className="w-4 h-4 text-slate-600 shrink-0" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-slate-600 shrink-0" />
+          )}
+          <IconComp className="w-4 h-4 text-slate-700 shrink-0" />
+          <span className="font-bold text-slate-900 text-xs sm:text-sm truncate">{title}</span>
+          <span className="text-xs text-slate-500 font-mono-num whitespace-nowrap">
+            · {itemCount} รายการ
+          </span>
+        </div>
+
         {pendingCount > 0 && (
-          <span className="text-xs text-amber-800 font-semibold font-mono-num whitespace-nowrap">
-            · {pendingLabel} {pendingCount} รายการ
-            {pendingAmount > 0 ? ` (฿${formatTHB(pendingAmount)})` : ''}
+          <span
+            title={`${pendingLabel} ${pendingCount} รายการ${pendingAmount > 0 ? ` (฿${formatTHB(pendingAmount)})` : ''}`}
+            className="inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-full border border-amber-300 bg-amber-50 text-[11px] font-semibold text-amber-950 whitespace-nowrap"
+          >
+            <Clock className="w-3 h-3 text-amber-600 shrink-0" />
+            <span>{pendingLabel}</span>
+            <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-white text-[10.5px] font-bold font-mono-num leading-none">
+              {pendingCount}
+            </span>
           </span>
         )}
+
+        {visibleAlerts.map((alert) => {
+          const style = ALERT_TONE_CLS[alert.tone];
+          const AlertIcon = alert.tone === 'blue' ? Clock : alert.tone === 'slate' ? AlertCircle : AlertTriangle;
+          return (
+            <span
+              key={alert.id}
+              title={
+                alert.title ||
+                `${alert.label} ${alert.count} รายการ${
+                  typeof alert.amount === 'number' && alert.amount > 0
+                    ? ` (฿${formatTHB(alert.amount)})`
+                    : ''
+                }`
+              }
+              className={`inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-full border text-[11px] font-semibold whitespace-nowrap ${style.wrap}`}
+            >
+              <AlertIcon className={`w-3 h-3 shrink-0 ${style.icon}`} />
+              <span>{alert.label}</span>
+              {typeof alert.amount === 'number' && alert.amount > 0 && (
+                <span className="text-[10.5px] font-mono-num opacity-85">
+                  ฿{formatTHB(alert.amount)}
+                </span>
+              )}
+              <span
+                className={`inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[10.5px] font-bold font-mono-num leading-none ${style.badge}`}
+              >
+                {alert.count}
+              </span>
+            </span>
+          );
+        })}
       </div>
+
       <div className="text-xs sm:text-sm font-mono-num font-bold text-slate-900 whitespace-nowrap ms-auto">
         รวมกลุ่มนี้ ฿{formatTHB(totalNet)}
       </div>
