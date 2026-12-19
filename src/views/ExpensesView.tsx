@@ -1362,8 +1362,11 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
           ตรวจเช็กและยื่น ภ.ง.ด. 3 / 53
         </button>
         {(() => {
+          const driveErrorCount = driveTaxInvoices.filter(
+            (r) => r.matchStatus === 'scan_error'
+          ).length;
           const drivePendingCount = driveTaxInvoices.filter(
-            (r) => r.matchStatus !== 'linked' && r.matchStatus !== 'scan_error'
+            (r) => r.matchStatus !== 'linked'
           ).length;
           return (
             <button
@@ -1379,10 +1382,19 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
               <span>ใบกำกับภาษี PDF (Drive)</span>
               {drivePendingCount > 0 && (
                 <span
+                  title={
+                    driveErrorCount > 0
+                      ? `มีไฟล์รอตรวจ ${drivePendingCount} ไฟล์ (สแกนไม่สำเร็จ ${driveErrorCount} ไฟล์)`
+                      : `มีไฟล์รอเชื่อมโยง/ตรวจสอบ ${drivePendingCount} ไฟล์`
+                  }
                   className={`px-1.5 py-0.5 text-[10px] font-bold font-mono-num rounded-full leading-none ${
-                    subTab === 'drive_tax_invoices'
-                      ? 'bg-amber-400 text-slate-950'
-                      : 'bg-amber-100 text-amber-800 border border-amber-300'
+                    driveErrorCount > 0
+                      ? subTab === 'drive_tax_invoices'
+                        ? 'bg-rose-400 text-slate-950'
+                        : 'bg-rose-100 text-rose-800 border border-rose-300'
+                      : subTab === 'drive_tax_invoices'
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'bg-amber-100 text-amber-800 border border-amber-300'
                   }`}
                 >
                   {drivePendingCount}

@@ -43,6 +43,7 @@ import {
   auth,
   clearDriveAccessToken,
   db,
+  getFirebaseTargetInfo,
   googleProvider,
   logFirestoreError,
   OperationType,
@@ -155,6 +156,7 @@ function MainApp() {
   const [annualLedgers, setAnnualLedgers] = useState<AnnualFinancialLedger[]>([]);
   const [urgentRequests, setUrgentRequests] = useState<UrgentExpenseRequest[]>([]);
   const [driveTaxInvoices, setDriveTaxInvoices] = useState<DriveTaxInvoiceRecord[]>([]);
+  const [firestoreSyncError, setFirestoreSyncError] = useState<string>('');
 
   const [publicUrgentOpen, setPublicUrgentOpen] = useState<boolean>(
     () =>
@@ -178,6 +180,7 @@ function MainApp() {
       if (!firebaseUser) {
         clearDriveAccessToken();
         setDriveTaxInvoices([]);
+        setFirestoreSyncError('');
         setUserProfile(null);
         return;
       }
@@ -264,15 +267,42 @@ function MainApp() {
         ? collection(db, colName)
         : query(collection(db, colName), where('teamUids', 'array-contains', user.uid));
 
+    const failedMap = new Map<string, string>();
+    const syncErrorBanner = () => {
+      if (failedMap.size === 0) {
+        setFirestoreSyncError('');
+        return;
+      }
+      const cols = Array.from(failedMap.keys()).join(', ');
+      const firstMsg = Array.from(failedMap.values())[0];
+      const { projectId, databaseId } = getFirebaseTargetInfo();
+      setFirestoreSyncError(
+        `ไม่สามารถโหลดข้อมูล (${cols}) จากฐานข้อมูล (${projectId} / ${databaseId}): ${firstMsg}`
+      );
+    };
+
+    const handleSyncError = (err: unknown, op: OperationType, colName: string) => {
+      logFirestoreError(err, op, colName);
+      failedMap.set(colName, err instanceof Error ? err.message : String(err || ''));
+      syncErrorBanner();
+    };
+
+    const handleSyncRecovered = (colName: string) => {
+      if (failedMap.delete(colName)) {
+        syncErrorBanner();
+      }
+    };
+
     const unsubUser = onSnapshot(
       doc(db, 'users', user.uid),
       (snap) => {
         if (snap.exists()) {
           setUserProfile(snap.data() as UserProfile);
         }
+        handleSyncRecovered(`users/${user.uid}`);
       },
       (err) => {
-        logFirestoreError(err, OperationType.GET, `users/${user.uid}`);
+        handleSyncError(err, OperationType.GET, `users/${user.uid}`);
       }
     );
 
@@ -290,9 +320,10 @@ function MainApp() {
             setShowGraphics(data.showGraphics);
           }
         }
+        handleSyncRecovered('settings/company_profile');
       },
       (err) => {
-        logFirestoreError(err, OperationType.GET, 'settings/company_profile');
+        handleSyncError(err, OperationType.GET, 'settings/company_profile');
       }
     );
 
@@ -302,9 +333,10 @@ function MainApp() {
         const rows = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Customer, 'id'>) }));
         rows.sort((a, b) => a.companyName.localeCompare(b.companyName, 'th'));
         setCustomers(rows);
+        handleSyncRecovered('customers');
       },
       (err) => {
-        logFirestoreError(err, OperationType.LIST, 'customers');
+        handleSyncError(err, OperationType.LIST, 'customers');
       }
     );
 
@@ -317,9 +349,10 @@ function MainApp() {
         }));
         rows.sort((a, b) => a.name.localeCompare(b.name, 'th'));
         setCategories(rows);
+        handleSyncRecovered('service_categories');
       },
       (err) => {
-        logFirestoreError(err, OperationType.LIST, 'service_categories');
+        handleSyncError(err, OperationType.LIST, 'service_categories');
       }
     );
 
@@ -329,9 +362,10 @@ function MainApp() {
         const rows = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Supplier, 'id'>) }));
         rows.sort((a, b) => a.name.localeCompare(b.name, 'th'));
         setSuppliers(rows);
+        handleSyncRecovered('suppliers');
       },
       (err) => {
-        logFirestoreError(err, OperationType.LIST, 'suppliers');
+        handleSyncError(err, OperationType.LIST, 'suppliers');
       }
     );
 
@@ -341,9 +375,10 @@ function MainApp() {
         const rows = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Project, 'id'>) }));
         rows.sort((a, b) => a.eventName.localeCompare(b.eventName, 'th'));
         setProjects(rows);
+        handleSyncRecovered('projects');
       },
       (err) => {
-        logFirestoreError(err, OperationType.LIST, 'projects');
+        handleSyncError(err, OperationType.LIST, 'projects');
       }
     );
 
@@ -356,9 +391,10 @@ function MainApp() {
         }));
         rows.sort((a, b) => (b.docDate || '').localeCompare(a.docDate || ''));
         setDocuments(rows);
+        handleSyncRecovered('documents');
       },
       (err) => {
-        logFirestoreError(err, OperationType.LIST, 'documents');
+        handleSyncError(err, OperationType.LIST, 'documents');
       }
     );
 
@@ -368,9 +404,10 @@ function MainApp() {
         const rows = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Expense, 'id'>) }));
         rows.sort((a, b) => (b.paymentDate || '').localeCompare(a.paymentDate || ''));
         setExpenses(rows);
+        handleSyncRecovered('expenses');
       },
       (err) => {
-        logFirestoreError(err, OperationType.LIST, 'expenses');
+        handleSyncError(err, OperationType.LIST, 'expenses');
       }
     );
 
@@ -383,9 +420,10 @@ function MainApp() {
         }));
         rows.sort((a, b) => (b.fiscalYearBe || 0) - (a.fiscalYearBe || 0));
         setAnnualLedgers(rows);
+        handleSyncRecovered('annual_ledgers');
       },
       (err) => {
-        logFirestoreError(err, OperationType.LIST, 'annual_ledgers');
+        handleSyncError(err, OperationType.LIST, 'annual_ledgers');
       }
     );
 
@@ -398,9 +436,10 @@ function MainApp() {
         }));
         rows.sort((a, b) => (b.modifiedTime || '').localeCompare(a.modifiedTime || ''));
         setDriveTaxInvoices(rows);
+        handleSyncRecovered('drive_tax_invoices');
       },
       (err) => {
-        logFirestoreError(err, OperationType.LIST, 'drive_tax_invoices');
+        handleSyncError(err, OperationType.LIST, 'drive_tax_invoices');
       }
     );
 
@@ -1102,6 +1141,25 @@ function MainApp() {
       {/* Main Content Area */}
       <main className="relative z-10 flex-1 lg:pl-64 min-w-0 pb-20 md:pb-6 lg:pb-0">
         <div className="max-w-[1440px] mx-auto p-3.5 sm:p-6 lg:p-8">
+          {firestoreSyncError && (
+            <div className="no-print mb-4 p-3.5 sm:p-4 rounded-xl border border-rose-200 bg-rose-50 text-rose-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertTriangle className="w-5 h-5 text-rose-700 shrink-0 mt-0.5" />
+                <div className="min-w-0 text-xs sm:text-sm space-y-0.5">
+                  <div className="font-bold">เกิดปัญหาการเชื่อมต่อข้อมูลบัญชีจากฐานข้อมูล</div>
+                  <div className="text-rose-800 break-words">{firestoreSyncError}</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="btn btn-sm btn-outline-danger bg-white whitespace-nowrap shrink-0"
+              >
+                รีโหลดหน้าเว็บ
+              </button>
+            </div>
+          )}
+
           {activeTab === 'dashboard' && (
             <DashboardView
               documents={documents}

@@ -23,26 +23,40 @@ import appletConfig from '../firebase-applet-config.json';
  * 1) Vercel / Vite environment variables (VITE_FIREBASE_*)
  * 2) AI Studio auto-provisioned firebase-applet-config.json
  */
-const envApiKey = import.meta.env.VITE_FIREBASE_API_KEY;
+const DEFAULT_APP_PROJECT_ID = 'gen-lang-client-0436034249';
+const DEFAULT_APP_FIRESTORE_DATABASE_ID = 'ai-studio-eb0394cd-ec3a-462a-8383-7cfe2f43eca9';
+
+const envApiKey = (import.meta.env.VITE_FIREBASE_API_KEY || '').trim();
+const envProjectId = (import.meta.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+const envDatabaseId = (import.meta.env.VITE_FIREBASE_DATABASE_ID || '').trim();
+const configDatabaseId = (
+  (appletConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || ''
+).trim();
+
+const resolvedProjectId = envProjectId || appletConfig.projectId;
+const candidateDatabaseId =
+  envDatabaseId && envDatabaseId !== '(default)'
+    ? envDatabaseId
+    : configDatabaseId && configDatabaseId !== '(default)'
+      ? configDatabaseId
+      : resolvedProjectId === DEFAULT_APP_PROJECT_ID
+        ? DEFAULT_APP_FIRESTORE_DATABASE_ID
+        : envDatabaseId || configDatabaseId || '(default)';
 
 const firebaseConfig = {
   apiKey: envApiKey || appletConfig.apiKey,
   authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || appletConfig.authDomain,
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || appletConfig.projectId,
+  projectId: resolvedProjectId,
   storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || appletConfig.storageBucket,
   messagingSenderId:
     import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || appletConfig.messagingSenderId,
   appId: import.meta.env.VITE_FIREBASE_APP_ID || appletConfig.appId,
-  firestoreDatabaseId:
-    import.meta.env.VITE_FIREBASE_DATABASE_ID ||
-    (appletConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
-    '(default)',
+  firestoreDatabaseId: candidateDatabaseId,
 };
 
 export const app: FirebaseApp = initializeApp(firebaseConfig);
 
-const databaseId =
-  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || '(default)';
+const databaseId = candidateDatabaseId || '(default)';
 
 export const db: Firestore =
   databaseId && databaseId !== '(default)'

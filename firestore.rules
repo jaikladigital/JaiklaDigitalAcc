@@ -466,7 +466,8 @@ service cloud.firestore {
           'buyerName', 'buyerTaxId', 'buyerCheckOk', 'receiptDate', 'description',
           'subtotal', 'vatRate', 'vatAmount', 'whtRate', 'totalAmount',
           'matchStatus', 'matchedExpenseId', 'matchConfidence', 'diffSummary',
-          'readabilityNote', 'createdBy', 'teamUids', 'createdAt', 'updatedAt'
+          'readabilityNote', 'extractMode', 'extractedModel',
+          'createdBy', 'teamUids', 'createdAt', 'updatedAt'
         ])
         && data.folderId is string && data.folderId.size() >= 1 && data.folderId.size() <= 128
         && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 250
@@ -496,6 +497,8 @@ service cloud.firestore {
         && (!('matchConfidence' in data) || (data.matchConfidence is number && data.matchConfidence >= 0 && data.matchConfidence <= 100))
         && (!('diffSummary' in data) || (data.diffSummary is string && data.diffSummary.size() <= 800))
         && (!('readabilityNote' in data) || (data.readabilityNote is string && data.readabilityNote.size() <= 500))
+        && (!('extractMode' in data) || data.extractMode in ['text', 'vision'])
+        && (!('extractedModel' in data) || (data.extractedModel is string && data.extractedModel.size() <= 80))
         && isValidId(data.createdBy)
         && isValidTeamList(data.teamUids)
         && data.createdAt is timestamp

@@ -22,6 +22,8 @@ export interface ReceiptOcrData {
   taxInvoiceNo?: string;
   buyerName?: string;
   buyerTaxId?: string;
+  extractMode?: 'text' | 'vision';
+  extractedModel?: string;
 }
 
 export interface ReceiptOcrResponse {

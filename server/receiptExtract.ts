@@ -34,6 +34,92 @@ export interface ReceiptExtractResult {
   taxInvoiceNo?: string;
   buyerName?: string;
   buyerTaxId?: string;
+  extractMode?: 'text' | 'vision';
+  extractedModel?: string;
+}
+
+interface PdfTextExtractionOutput {
+  text: string;
+  pageCount: number;
+  usable: boolean;
+}
+
+async function extractTextFromPdfBase64(base64Data: string): Promise<PdfTextExtractionOutput> {
+  try {
+    const buffer = Buffer.from(base64Data, 'base64');
+    if (buffer.byteLength < 64) {
+      return { text: '', pageCount: 0, usable: false };
+    }
+
+    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const loadingTask = pdfjs.getDocument({
+      data: new Uint8Array(buffer),
+      disableFontFace: true,
+      useSystemFonts: true,
+      verbosity: 0,
+    });
+    const pdfDoc = await loadingTask.promise;
+    const maxPages = Math.min(pdfDoc.numPages || 1, 8);
+    const pageTexts: string[] = [];
+
+    for (let pageNo = 1; pageNo <= maxPages; pageNo++) {
+      const page = await pdfDoc.getPage(pageNo);
+      const textContent = await page.getTextContent();
+      const lines: string[] = [];
+      let currentLine = '';
+      let lastY: number | null = null;
+
+      for (const rawItem of textContent.items) {
+        const item = rawItem as { str?: string; hasEOL?: boolean; transform?: number[] };
+        const str = typeof item.str === 'string' ? item.str : '';
+        if (!str && !item.hasEOL) continue;
+        const y = Array.isArray(item.transform) && item.transform.length >= 6 ? item.transform[5] : null;
+        if (lastY !== null && y !== null && Math.abs(y - lastY) > 3 && currentLine.trim()) {
+          lines.push(currentLine.trim());
+          currentLine = '';
+        }
+        currentLine += (currentLine && str && !currentLine.endsWith(' ') && !str.startsWith(' ') ? ' ' : '') + str;
+        if (item.hasEOL && currentLine.trim()) {
+          lines.push(currentLine.trim());
+          currentLine = '';
+        }
+        if (y !== null) lastY = y;
+      }
+      if (currentLine.trim()) {
+        lines.push(currentLine.trim());
+      }
+      const joined = lines.join('\n').trim();
+      if (joined) {
+        pageTexts.push(`--- หน้าที่ ${pageNo} ---\n${joined}`);
+      }
+    }
+
+    const totalPages = pdfDoc.numPages || maxPages;
+    await loadingTask.destroy().catch(() => {});
+
+    const combined = pageTexts.join('\n\n').trim().slice(0, 14000);
+    const nonSpace = combined.replace(/\s+/g, '');
+    if (nonSpace.length < 45) {
+      return { text: combined, pageCount: totalPages, usable: false };
+    }
+
+    // Guard against broken Thai ToUnicode CMaps (excessive replacement chars or PUA glyphs)
+    const badGlyphCount = (nonSpace.match(/[\uFFFD\uE000-\uF8FF]/g) || []).length;
+    if (badGlyphCount / nonSpace.length > 0.08) {
+      return { text: '', pageCount: totalPages, usable: false };
+    }
+
+    const readableChars = (nonSpace.match(/[0-9a-zA-Z\u0E00-\u0E7F]/g) || []).length;
+    const hasInvoiceSignal =
+      /(\d{13}|vat|tax|invoice|total|baht|receipt|ภาษี|ใบกำกับ|ใบเสร็จ|มูลค่า|รวมทั้งสิ้น|ผู้ซื้อ|วันที่|เลขที่)/i.test(
+        combined
+      );
+    const usable = readableChars >= 35 && hasInvoiceSignal;
+
+    return { text: combined, pageCount: totalPages, usable };
+  } catch {
+    return { text: '', pageCount: 0, usable: false };
+  }
 }
 
 export class ReceiptExtractError extends Error {
@@ -108,58 +194,207 @@ export async function extractReceiptFromImage(
     'ห้ามเดาตัวเลขหรือข้อความที่มองไม่เห็นเด็ดขาด',
   ].join('\n');
 
-  const contentParts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [];
-  for (const p of cleanPages) {
-    contentParts.push({ text: `--- หน้าที่ ${p.pageNumber} ---` });
-    contentParts.push({
-      inlineData: {
-        mimeType: p.mimeType,
-        data: p.data,
-      },
-    });
+  const isSinglePdf =
+    cleanPages.length === 1 && cleanPages[0].mimeType.toLowerCase() === 'application/pdf';
+  let extractMode: 'text' | 'vision' = 'vision';
+  let extractedPdfPageCount = cleanPages.length;
+  let pdfTextOutput: PdfTextExtractionOutput | null = null;
+
+  if (isSinglePdf) {
+    pdfTextOutput = await extractTextFromPdfBase64(cleanPages[0].data);
+    if (pdfTextOutput.usable && pdfTextOutput.text) {
+      extractMode = 'text';
+      extractedPdfPageCount = Math.max(1, pdfTextOutput.pageCount);
+    }
   }
-  contentParts.push({ text: promptText });
+
+  const contentParts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [];
+  if (extractMode === 'text' && pdfTextOutput?.text) {
+    contentParts.push({
+      text: `ข้อความที่ดึงได้โดยตรงจากไฟล์ PDF (e-Tax / เอกสารดิจิทัล จำนวน ${extractedPdfPageCount} หน้า):\n\n${pdfTextOutput.text}\n\n${promptText}`,
+    });
+  } else {
+    for (const p of cleanPages) {
+      contentParts.push({ text: `--- หน้าที่ ${p.pageNumber} ---` });
+      contentParts.push({
+        inlineData: {
+          mimeType: p.mimeType,
+          data: p.data,
+        },
+      });
+    }
+    contentParts.push({ text: promptText });
+  }
+
+  const FALLBACK_MODELS = [
+    'gemini-4-hydrogen',
+    'gemini-helium',
+    'gemini-3.5-flash-lite',
+  ] as const;
+
+  const isRetryableError = (err: unknown): boolean => {
+    const raw = err instanceof Error ? err.message : String(err || '');
+    const lower = raw.toLowerCase();
+    return (
+      raw.includes('503') ||
+      raw.includes('500') ||
+      raw.includes('504') ||
+      raw.includes('429') ||
+      lower.includes('unavailable') ||
+      lower.includes('high demand') ||
+      lower.includes('overloaded') ||
+      lower.includes('resource_exhausted') ||
+      lower.includes('deadline_exceeded') ||
+      lower.includes('timeout') ||
+      lower.includes('fetch failed') ||
+      lower.includes('econnreset')
+    );
+  };
+
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const formatFriendlyScanError = (err: unknown): { message: string; status: number } => {
+    const raw = err instanceof Error ? err.message : String(err || '');
+    const lower = raw.toLowerCase();
+    if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || raw.includes('403')) {
+      return {
+        message: 'API Key ของ Gemini ไม่ถูกต้องหรือไม่มีสิทธิ์ใช้งาน กรุณาตรวจสอบใน Settings > Secrets',
+        status: 403,
+      };
+    }
+    if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+      return {
+        message: 'โควต้าการสแกนเอกสารเต็มชั่วคราว กรุณารอสักครู่แล้วกด "สแกนตรวจใหม่"',
+        status: 429,
+      };
+    }
+    if (
+      raw.includes('503') ||
+      lower.includes('unavailable') ||
+      lower.includes('high demand') ||
+      lower.includes('overloaded')
+    ) {
+      return {
+        message:
+          'บริการ AI มีผู้ใช้งานหนาแน่นชั่วคราว (503) ระบบลองสลับโมเดลสำรองแล้วยังไม่ว่าง กรุณารอสักครู่แล้วกด "สแกนซ้ำ"',
+        status: 503,
+      };
+    }
+    if (raw.includes('NOT_FOUND') || raw.includes('404')) {
+      return {
+        message: 'ไม่พบโมเดล AI สำหรับสแกนเอกสารชั่วคราว กรุณาลองใหม่อีกครั้ง',
+        status: 502,
+      };
+    }
+    // Strip ugly raw JSON payloads if present
+    let readableDetail = raw;
+    try {
+      const parsedErr = JSON.parse(raw) as { error?: { message?: string } };
+      if (parsedErr?.error?.message) {
+        readableDetail = parsedErr.error.message;
+      }
+    } catch {
+      // keep raw text
+    }
+    return {
+      message: `เกิดข้อผิดพลาดในการอ่านเอกสารที่สแกน: ${readableDetail}`,
+      status: 502,
+    };
+  };
+
+  let lastError: unknown = null;
+  let responseText = '';
+  let winningModel = '';
+
+  const genConfig = {
+    systemInstruction:
+      'คุณคือผู้เชี่ยวชาญด้านบัญชีและภาษีอากรไทยของ บริษัท ใจกล้า ดิจิตอล จำกัด ที่สกัดข้อมูลจากเอกสารสแกนกระดาษหลายหน้า (PDF/TIFF/ภาพถ่ายความละเอียดสูง) ได้อย่างแม่นยำ ตรงไปตรงมา',
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        readable: { type: Type.BOOLEAN },
+        readabilityNote: { type: Type.STRING },
+        vendorName: { type: Type.STRING },
+        vendorTaxId: { type: Type.STRING },
+        vendorEntityType: { type: Type.STRING },
+        vendorAddress: { type: Type.STRING },
+        receiptDate: { type: Type.STRING },
+        documentCategory: { type: Type.STRING },
+        description: { type: Type.STRING },
+        subtotal: { type: Type.NUMBER },
+        vatRate: { type: Type.NUMBER },
+        vatAmount: { type: Type.NUMBER },
+        whtRate: { type: Type.NUMBER },
+        totalAmount: { type: Type.NUMBER },
+        pageSummary: { type: Type.STRING },
+        unreadableFields: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+        },
+        isFullTaxInvoice: { type: Type.BOOLEAN },
+        taxInvoiceNo: { type: Type.STRING },
+        buyerName: { type: Type.STRING },
+        buyerTaxId: { type: Type.STRING },
+      },
+    },
+  };
+
+  for (let mIdx = 0; mIdx < FALLBACK_MODELS.length; mIdx++) {
+    const modelName = FALLBACK_MODELS[mIdx];
+    const maxAttempts = mIdx === 0 ? 2 : 1;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const response = await ai.models.generateContent({
+          model: modelName,
+          contents: { parts: contentParts },
+          config: genConfig,
+        });
+        responseText = (response.text ?? '{}').trim();
+        winningModel = modelName;
+        lastError = null;
+        break;
+      } catch (err) {
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err || '');
+        if (
+          msg.includes('API_KEY_INVALID') ||
+          msg.includes('PERMISSION_DENIED') ||
+          msg.includes('403')
+        ) {
+          const friendly = formatFriendlyScanError(err);
+          throw new ReceiptExtractError(friendly.message, friendly.status);
+        }
+
+        const canRetry = isRetryableError(err) || msg.includes('404') || msg.includes('NOT_FOUND');
+        if (!canRetry) {
+          const friendly = formatFriendlyScanError(err);
+          throw new ReceiptExtractError(friendly.message, friendly.status);
+        }
+
+        if (attempt + 1 < maxAttempts) {
+          await sleep(750 * (attempt + 1));
+        }
+      }
+    }
+
+    if (!lastError && responseText) {
+      break;
+    }
+
+    if (mIdx + 1 < FALLBACK_MODELS.length) {
+      await sleep(350);
+    }
+  }
+
+  if (lastError && !responseText) {
+    const friendly = formatFriendlyScanError(lastError);
+    throw new ReceiptExtractError(friendly.message, friendly.status);
+  }
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: { parts: contentParts },
-      config: {
-        systemInstruction:
-          'คุณคือผู้เชี่ยวชาญด้านบัญชีและภาษีอากรไทยของ บริษัท ใจกล้า ดิจิตอล จำกัด ที่สกัดข้อมูลจากเอกสารสแกนกระดาษหลายหน้า (PDF/TIFF/ภาพถ่ายความละเอียดสูง) ได้อย่างแม่นยำ ตรงไปตรงมา',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            readable: { type: Type.BOOLEAN },
-            readabilityNote: { type: Type.STRING },
-            vendorName: { type: Type.STRING },
-            vendorTaxId: { type: Type.STRING },
-            vendorEntityType: { type: Type.STRING },
-            vendorAddress: { type: Type.STRING },
-            receiptDate: { type: Type.STRING },
-            documentCategory: { type: Type.STRING },
-            description: { type: Type.STRING },
-            subtotal: { type: Type.NUMBER },
-            vatRate: { type: Type.NUMBER },
-            vatAmount: { type: Type.NUMBER },
-            whtRate: { type: Type.NUMBER },
-            totalAmount: { type: Type.NUMBER },
-            pageSummary: { type: Type.STRING },
-            unreadableFields: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-            isFullTaxInvoice: { type: Type.BOOLEAN },
-            taxInvoiceNo: { type: Type.STRING },
-            buyerName: { type: Type.STRING },
-            buyerTaxId: { type: Type.STRING },
-          },
-        },
-      },
-    });
-
-    const raw = (response.text ?? '{}').trim();
+    const raw = responseText;
     const cleaned = raw
       .replace(/^```(?:json)?\s*/i, '')
       .replace(/\s*```$/i, '')
@@ -211,7 +446,7 @@ export async function extractReceiptFromImage(
       vatAmount,
       whtRate,
       totalAmount,
-      pageCountScanned: cleanPages.length,
+      pageCountScanned: extractMode === 'text' ? extractedPdfPageCount : cleanPages.length,
       pageSummary: String(parsed.pageSummary || '').trim(),
       unreadableFields: Array.isArray(parsed.unreadableFields)
         ? parsed.unreadableFields.map((x) => String(x))
@@ -220,21 +455,12 @@ export async function extractReceiptFromImage(
       taxInvoiceNo: String(parsed.taxInvoiceNo || '').trim(),
       buyerName: String(parsed.buyerName || '').trim(),
       buyerTaxId: String(parsed.buyerTaxId || '').replace(/\D/g, '').slice(0, 20),
+      extractMode,
+      extractedModel: winningModel || undefined,
     };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'ไม่สามารถสแกนเอกสารได้ในขณะนี้';
-    if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
-      throw new ReceiptExtractError(
-        'API Key ของ Gemini ไม่ถูกต้องหรือไม่มีสิทธิ์ใช้งาน กรุณาตรวจสอบใน Settings > Secrets',
-        403
-      );
-    }
-    if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
-      throw new ReceiptExtractError(
-        'โควต้าการสแกนเอกสารเต็มชั่วคราว กรุณารอสักครู่หรือกรอกข้อมูลด้วยตนเอง',
-        429
-      );
-    }
-    throw new ReceiptExtractError(`เกิดข้อผิดพลาดในการอ่านเอกสารที่สแกน: ${msg}`, 502);
+    if (err instanceof ReceiptExtractError) throw err;
+    const friendly = formatFriendlyScanError(err);
+    throw new ReceiptExtractError(friendly.message, friendly.status);
   }
 }

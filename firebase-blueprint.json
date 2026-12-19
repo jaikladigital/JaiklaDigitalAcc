@@ -380,6 +380,8 @@
         "matchConfidence": { "type": "number" },
         "diffSummary": { "type": "string", "maxLength": 800 },
         "readabilityNote": { "type": "string", "maxLength": 500 },
+        "extractMode": { "type": "string", "enum": ["text", "vision"] },
+        "extractedModel": { "type": "string", "maxLength": 80 },
         "createdBy": { "type": "string", "maxLength": 128 },
         "teamUids": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },

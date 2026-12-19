@@ -519,7 +519,148 @@ export function buildDriveTaxInvoicePayload(params: {
     matchConfidence: Math.min(100, Math.max(0, Math.round(match?.confidence || 0))),
     diffSummary: clampString(errorMessage || match?.diffSummary || '', 800),
     readabilityNote: clampString(extracted?.readabilityNote || '', 500),
+    ...(extracted?.extractMode === 'text' || extracted?.extractMode === 'vision'
+      ? { extractMode: extracted.extractMode }
+      : {}),
+    ...(extracted?.extractedModel
+      ? { extractedModel: clampString(extracted.extractedModel, 80) }
+      : {}),
     createdBy: clampString(createdBy, 128),
     teamUids,
   };
 }
+
+export function normalizeTaxInvoiceNo(raw?: string): string {
+  return (raw || '')
+    .toUpperCase()
+    .replace(/[\s.\-_/#]+/g, '')
+    .trim();
+}
+
+export interface DuplicateTaxInvoiceInfo {
+  normalizedNo: string;
+  rawNo: string;
+  otherFiles: Array<{ fileId: string; fileName: string }>;
+  matchingExpenses: Array<{ expenseId: string; supplierName: string; paymentDate: string }>;
+}
+
+/**
+ * Detects duplicate tax invoice numbers across scanned Drive PDFs and existing expense descriptions.
+ */
+export function findDuplicateTaxInvoiceMap(
+  records: DriveTaxInvoiceRecord[],
+  expenses: Expense[]
+): Map<string, DuplicateTaxInvoiceInfo> {
+  const byNormNo = new Map<string, DriveTaxInvoiceRecord[]>();
+
+  for (const r of records) {
+    if (r.matchStatus === 'scan_error') continue;
+    const norm = normalizeTaxInvoiceNo(r.taxInvoiceNo);
+    if (norm.length < 4) continue;
+    const bucket = byNormNo.get(norm) || [];
+    bucket.push(r);
+    byNormNo.set(norm, bucket);
+  }
+
+  const normalizedExpenseDescs = expenses.map((e) => ({
+    expense: e,
+    normText: normalizeTaxInvoiceNo(`${e.description || ''} ${e.emergencyVoucherNo || ''}`),
+  }));
+
+  const dupMap = new Map<string, DuplicateTaxInvoiceInfo>();
+
+  for (const [norm, recs] of byNormNo.entries()) {
+    for (const current of recs) {
+      const otherFiles = recs
+        .filter((x) => x.id !== current.id)
+        .map((x) => ({ fileId: x.id, fileName: x.fileName }));
+
+      // Check if this invoice number appears in an expense description OTHER than the expense already linked to this PDF
+      const matchingExpenses = normalizedExpenseDescs
+        .filter((item) => {
+          const isLinkedToCurrent =
+            (current.matchedExpenseId && item.expense.id === current.matchedExpenseId) ||
+            (item.expense.scanFileUrl || '').includes(current.id) ||
+            (item.expense.receiptUrl || '').includes(current.id);
+          if (isLinkedToCurrent) return false;
+          return norm.length >= 6 && item.normText.includes(norm);
+        })
+        .map((item) => ({
+          expenseId: item.expense.id,
+          supplierName: item.expense.supplierName,
+          paymentDate: item.expense.paymentDate,
+        }));
+
+      if (otherFiles.length > 0 || matchingExpenses.length > 0) {
+        dupMap.set(current.id, {
+          normalizedNo: norm,
+          rawNo: current.taxInvoiceNo || norm,
+          otherFiles,
+          matchingExpenses,
+        });
+      }
+    }
+  }
+
+  return dupMap;
+}
+
+/**
+ * Returns true when a scanned PDF row is safe for 1-click batch auto-linking.
+ */
+export function isAutoLinkEligible(params: {
+  fileId: string;
+  isNewOrModified: boolean;
+  record?: DriveTaxInvoiceRecord;
+  liveMatch?: TaxInvoiceReconciliationResult;
+  hasDuplicate: boolean;
+}): boolean {
+  const { fileId, isNewOrModified, record, liveMatch, hasDuplicate } = params;
+  if (isNewOrModified || !record || !liveMatch?.bestExpense) return false;
+  if (record.matchStatus === 'linked' || record.matchStatus === 'scan_error') return false;
+  if (liveMatch.status !== 'exact_match') return false;
+  if (liveMatch.confidence < 85) return false;
+  if (!liveMatch.buyerCheckOk) return false;
+  if (record.isFullTaxInvoice === false) return false;
+  if (hasDuplicate) return false;
+
+  const targetScanUrl = liveMatch.bestExpense.scanFileUrl || '';
+  if (targetScanUrl.includes('drive.google.com') && !targetScanUrl.includes(fileId)) {
+    return false;
+  }
+  return true;
+}
+
+const THAI_MONTH_NAMES = [
+  'มกราคม',
+  'กุมภาพันธ์',
+  'มีนาคม',
+  'เมษายน',
+  'พฤษภาคม',
+  'มิถุนายน',
+  'กรกฎาคม',
+  'สิงหาคม',
+  'กันยายน',
+  'ตุลาคม',
+  'พฤศจิกายน',
+  'ธันวาคม',
+];
+
+export function getDriveInvoiceMonthKey(
+  record?: DriveTaxInvoiceRecord,
+  modifiedTime?: string
+): string {
+  const dateStr = (record?.receiptDate || modifiedTime || '').slice(0, 7);
+  if (/^\d{4}-\d{2}$/.test(dateStr)) return dateStr;
+  return 'unknown';
+}
+
+export function formatThaiMonthYear(monthKey: string): string {
+  if (!/^\d{4}-\d{2}$/.test(monthKey)) return 'ไม่ระบุเดือน';
+  const [yStr, mStr] = monthKey.split('-');
+  const yearCe = Number(yStr);
+  const monthIdx = Number(mStr) - 1;
+  if (!Number.isFinite(yearCe) || monthIdx < 0 || monthIdx > 11) return monthKey;
+  return `${THAI_MONTH_NAMES[monthIdx]} ${yearCe + 543}`;
+}
+

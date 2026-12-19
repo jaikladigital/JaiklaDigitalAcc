@@ -438,6 +438,8 @@ export interface DriveTaxInvoiceRecord {
   matchConfidence?: number;
   diffSummary?: string;
   readabilityNote?: string;
+  extractMode?: 'text' | 'vision';
+  extractedModel?: string;
   createdBy: string;
   teamUids: string[];
   createdAt?: Timestamp;
