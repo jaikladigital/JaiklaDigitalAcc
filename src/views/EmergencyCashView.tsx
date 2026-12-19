@@ -9,14 +9,19 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import {
+  AlertCircle,
   AlertTriangle,
   Building2,
   Camera,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   Edit3,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileStack,
   FileText,
   Image as ImageIcon,
@@ -160,20 +165,160 @@ interface EmergencyCashViewProps {
 
 const STATUS_META: Record<
   EmergencyCashStatus,
-  { label: string; badgeCls: string }
+  { label: string; shortLabel: string; badgeCls: string; activeBtnCls: string }
 > = {
   pending_reimburse: {
     label: 'รอตรวจสอบ / เบิกคืน',
-    badgeCls: 'bg-amber-50 text-amber-800 border-amber-200',
+    shortLabel: 'รอตรวจ',
+    badgeCls: 'bg-amber-100 text-amber-950 border-amber-400',
+    activeBtnCls: 'bg-amber-500 text-white border-amber-600 shadow-xs font-bold',
   },
   approved: {
     label: 'อนุมัติจ่ายคืนแล้ว',
-    badgeCls: 'bg-blue-50 text-blue-800 border-blue-200',
+    shortLabel: 'อนุมัติแล้ว',
+    badgeCls: 'bg-blue-100 text-blue-950 border-blue-400',
+    activeBtnCls: 'bg-blue-600 text-white border-blue-700 shadow-xs font-bold',
   },
   reimbursed: {
     label: 'คืนเงินสดเรียบร้อย',
-    badgeCls: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+    shortLabel: 'คืนแล้ว',
+    badgeCls: 'bg-emerald-50 text-emerald-900 border-emerald-300',
+    activeBtnCls: 'bg-emerald-600 text-white border-emerald-700 shadow-xs font-bold',
   },
+};
+
+const HIDE_URGENT_TABLE_KEY = 'jkd_hide_urgent_inbox_table';
+const HIDE_EMERGENCY_TABLE_KEY = 'jkd_hide_emergency_cash_table';
+
+function readStoredBool(key: string): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredBool(key: string, value: boolean): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(key, value ? '1' : '0');
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function getDaysSinceIsoDate(isoDate?: string): number {
+  if (!isoDate || isoDate.length < 10) return 0;
+  const parsed = new Date(`${isoDate.slice(0, 10)}T00:00:00`);
+  if (Number.isNaN(parsed.getTime())) return 0;
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const diffDays = Math.floor((todayStart.getTime() - parsed.getTime()) / 86400000);
+  return diffDays > 0 ? diffDays : 0;
+}
+
+interface ReimbursementStatusControlProps {
+  status: EmergencyCashStatus;
+  paymentDate?: string;
+  disabled?: boolean;
+  onChange: (nextStatus: EmergencyCashStatus) => void;
+  compact?: boolean;
+}
+
+const ReimbursementStatusControl: React.FC<ReimbursementStatusControlProps> = ({
+  status,
+  paymentDate,
+  disabled = false,
+  onChange,
+  compact = false,
+}) => {
+  const daysPending = status === 'reimbursed' ? 0 : getDaysSinceIsoDate(paymentDate);
+  const isOverdue = status === 'pending_reimburse' && daysPending >= 3;
+  const isApprovedWaiting = status === 'approved';
+
+  const statusHeaderCls =
+    status === 'pending_reimburse'
+      ? 'bg-amber-100 text-amber-950 border-amber-400'
+      : status === 'approved'
+        ? 'bg-blue-100 text-blue-950 border-blue-400'
+        : 'bg-emerald-50 text-emerald-900 border-emerald-300';
+
+  const StatusIcon =
+    status === 'pending_reimburse'
+      ? AlertCircle
+      : status === 'approved'
+        ? Clock
+        : CheckCircle2;
+
+  const steps: Array<{ value: EmergencyCashStatus; label: string }> = [
+    { value: 'pending_reimburse', label: 'รอตรวจ' },
+    { value: 'approved', label: 'อนุมัติ' },
+    { value: 'reimbursed', label: 'คืนแล้ว' },
+  ];
+
+  return (
+    <div className={`flex flex-col gap-1.5 ${compact ? 'w-full' : 'min-w-[196px] mx-auto'}`}>
+      {/* High-contrast current status readout */}
+      <div
+        className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs font-bold ${statusHeaderCls}`}
+      >
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <StatusIcon className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            {status === 'pending_reimburse'
+              ? 'รอการตรวจสอบ'
+              : status === 'approved'
+                ? 'อนุมัติจ่ายคืนแล้ว'
+                : 'คืนเงินสดเรียบร้อย'}
+          </span>
+        </span>
+        {isOverdue && (
+          <span className="text-[10.5px] font-mono-num font-bold text-rose-800 whitespace-nowrap">
+            ค้าง {daysPending} วัน
+          </span>
+        )}
+        {isApprovedWaiting && daysPending >= 3 && (
+          <span className="text-[10.5px] font-mono-num font-semibold text-blue-800 whitespace-nowrap">
+            รอจ่าย {daysPending} วัน
+          </span>
+        )}
+      </div>
+
+      {/* 1-click 3-step segmented status selector */}
+      <div
+        role="group"
+        aria-label="เปลี่ยนสถานะเบิกคืนเงินสด"
+        className="grid grid-cols-3 gap-1 p-0.5 bg-slate-100 border border-slate-200 rounded-lg"
+      >
+        {steps.map((step) => {
+          const active = status === step.value;
+          return (
+            <button
+              key={step.value}
+              type="button"
+              disabled={disabled || active}
+              aria-pressed={active}
+              onClick={() => onChange(step.value)}
+              className={`min-h-[30px] px-1.5 py-1 text-[11px] rounded-md border transition-colors whitespace-nowrap disabled:cursor-default ${
+                active
+                  ? STATUS_META[step.value].activeBtnCls
+                  : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-white font-medium'
+              } ${disabled && !active ? 'opacity-50' : ''}`}
+            >
+              {step.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {status === 'pending_reimburse' && (
+        <div className="text-[10.5px] text-amber-900 text-center leading-tight">
+          ยังไม่ได้เปลี่ยนสถานะ — กด “อนุมัติ” หรือ “คืนแล้ว” ได้ทันที
+        </div>
+      )}
+    </div>
+  );
 };
 
 export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
@@ -196,6 +341,29 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
   const [showRichMenuGuide, setShowRichMenuGuide] = useState(false);
   const [deletingUrgentId, setDeletingUrgentId] = useState<string | null>(null);
   const [deletingExpenseId, setDeletingExpenseId] = useState<string | null>(null);
+  const [updatingStatusId, setUpdatingStatusId] = useState<string | null>(null);
+  const [hideUrgentTable, setHideUrgentTable] = useState<boolean>(() =>
+    readStoredBool(HIDE_URGENT_TABLE_KEY)
+  );
+  const [hideEmergencyTable, setHideEmergencyTable] = useState<boolean>(() =>
+    readStoredBool(HIDE_EMERGENCY_TABLE_KEY)
+  );
+
+  const toggleHideUrgentTable = () => {
+    setHideUrgentTable((prev) => {
+      const next = !prev;
+      writeStoredBool(HIDE_URGENT_TABLE_KEY, next);
+      return next;
+    });
+  };
+
+  const toggleHideEmergencyTable = () => {
+    setHideEmergencyTable((prev) => {
+      const next = !prev;
+      writeStoredBool(HIDE_EMERGENCY_TABLE_KEY, next);
+      return next;
+    });
+  };
 
   const overheadReadiness = useMemo(
     () => checkOverheadReadiness(company, customers, projects, categories),
@@ -623,16 +791,57 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
           acc.pendingCount += 1;
           acc.pendingAmount += e.netPaid;
         } else if (st === 'approved') {
+          acc.approvedCount += 1;
           acc.approvedAmount += e.netPaid;
         } else {
+          acc.reimbursedCount += 1;
           acc.reimbursedAmount += e.netPaid;
+        }
+        if (!e.receiptUrl && !e.scanFileUrl) {
+          acc.missingReceiptCount += 1;
         }
         acc.totalAmount += e.netPaid;
         return acc;
       },
-      { pendingCount: 0, pendingAmount: 0, approvedAmount: 0, reimbursedAmount: 0, totalAmount: 0 }
+      {
+        pendingCount: 0,
+        pendingAmount: 0,
+        approvedCount: 0,
+        approvedAmount: 0,
+        reimbursedCount: 0,
+        reimbursedAmount: 0,
+        missingReceiptCount: 0,
+        totalAmount: 0,
+      }
     );
   }, [emergencyExpenses]);
+
+  const urgentAlertStats = useMemo(() => {
+    let pendingReviewCount = 0;
+    let pendingReviewAmount = 0;
+    let brokenLinkCount = 0;
+    let missingReceiptCount = 0;
+    for (const r of urgentRequests) {
+      const eff = getEffectiveUrgentRequestStatus(r, expenses);
+      if (eff === 'pending_review') {
+        pendingReviewCount += 1;
+        pendingReviewAmount += r.netPaid || 0;
+      }
+      if (expenses.length > 0 && hasBrokenExpenseLink(r, expenses)) {
+        brokenLinkCount += 1;
+      }
+      if (!r.receiptUrl) {
+        missingReceiptCount += 1;
+      }
+    }
+    return {
+      pendingReviewCount,
+      pendingReviewAmount,
+      brokenLinkCount,
+      missingReceiptCount,
+      totalUnresolved: pendingReviewCount + brokenLinkCount,
+    };
+  }, [urgentRequests, expenses]);
 
   const calcResult = useMemo(
     () =>
@@ -1279,6 +1488,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
   };
 
   const handleStatusChange = async (exp: Expense, nextStatus: EmergencyCashStatus) => {
+    if (updatingStatusId === exp.id) return;
+    setUpdatingStatusId(exp.id);
     try {
       await updateDoc(doc(db, 'expenses', exp.id), {
         emergencyStatus: nextStatus,
@@ -1292,6 +1503,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         targetCollection: 'expenses',
       });
       toastError(friendly.title, friendly.message);
+    } finally {
+      setUpdatingStatusId(null);
     }
   };
 
@@ -1520,55 +1733,99 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         </div>
       )}
 
-      {/* 4-Card Summary */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        <div className="figma-card p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 font-medium">
+      {/* 4-Card Summary (Clickable quick-filters) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+        <button
+          type="button"
+          onClick={() => {
+            setFilterStatus('pending_reimburse');
+            setHideEmergencyTable(false);
+            writeStoredBool(HIDE_EMERGENCY_TABLE_KEY, false);
+          }}
+          className={`figma-card p-4 text-left transition-all hover:border-amber-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
+            filterStatus === 'pending_reimburse' ? 'ring-2 ring-amber-400 border-amber-400 bg-amber-50/40' : ''
+          }`}
+        >
+          <div className="flex items-center justify-between text-xs text-amber-900 font-semibold">
             <span>รอตรวจสอบ / เบิกคืนเงินสด</span>
-            <Clock className="w-4 h-4 text-amber-600" />
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
           </div>
-          <div className="text-2xl font-bold font-mono-num text-amber-700 mt-1.5">
+          <div className="text-2xl font-bold font-mono-num text-amber-800 mt-1.5">
             ฿{formatTHB(stats.pendingAmount)}
           </div>
-          <div className="text-xs text-slate-500 mt-1">
-            ค้างดำเนินการ <strong className="font-mono-num">{stats.pendingCount}</strong> รายการ
+          <div className="text-xs text-slate-600 mt-1">
+            ยังไม่เปลี่ยนสถานะ <strong className="font-mono-num text-amber-900">{stats.pendingCount}</strong> รายการ
           </div>
-        </div>
+        </button>
 
-        <div className="figma-card p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 font-medium">
+        <button
+          type="button"
+          onClick={() => {
+            setFilterStatus('approved');
+            setHideEmergencyTable(false);
+            writeStoredBool(HIDE_EMERGENCY_TABLE_KEY, false);
+          }}
+          className={`figma-card p-4 text-left transition-all hover:border-blue-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+            filterStatus === 'approved' ? 'ring-2 ring-blue-400 border-blue-400 bg-blue-50/40' : ''
+          }`}
+        >
+          <div className="flex items-center justify-between text-xs text-blue-900 font-semibold">
             <span>อนุมัติแล้ว (รอจ่ายเงินคืน)</span>
-            <UserCheck className="w-4 h-4 text-blue-700" />
+            <UserCheck className="w-4 h-4 text-blue-700 shrink-0" />
           </div>
           <div className="text-2xl font-bold font-mono-num text-blue-700 mt-1.5">
             ฿{formatTHB(stats.approvedAmount)}
           </div>
-          <div className="text-xs text-slate-500 mt-1">พร้อมจ่ายคืนพนักงาน / ซัพพลายเยอร์</div>
-        </div>
+          <div className="text-xs text-slate-600 mt-1">
+            รอโอน/จ่ายคืน <strong className="font-mono-num text-blue-800">{stats.approvedCount}</strong> รายการ
+          </div>
+        </button>
 
-        <div className="figma-card p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 font-medium">
+        <button
+          type="button"
+          onClick={() => {
+            setFilterStatus('reimbursed');
+            setHideEmergencyTable(false);
+            writeStoredBool(HIDE_EMERGENCY_TABLE_KEY, false);
+          }}
+          className={`figma-card p-4 text-left transition-all hover:border-emerald-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
+            filterStatus === 'reimbursed' ? 'ring-2 ring-emerald-400 border-emerald-400 bg-emerald-50/40' : ''
+          }`}
+        >
+          <div className="flex items-center justify-between text-xs text-emerald-900 font-semibold">
             <span>คืนเงินสดเรียบร้อยแล้ว</span>
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
           </div>
           <div className="text-2xl font-bold font-mono-num text-emerald-700 mt-1.5">
             ฿{formatTHB(stats.reimbursedAmount)}
           </div>
-          <div className="text-xs text-slate-500 mt-1">ปิดยอดเบิกจ่ายฉุกเฉินแล้ว</div>
-        </div>
+          <div className="text-xs text-slate-600 mt-1">
+            ปิดยอดแล้ว <strong className="font-mono-num text-emerald-800">{stats.reimbursedCount}</strong> รายการ
+          </div>
+        </button>
 
-        <div className="figma-card p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 font-medium">
+        <button
+          type="button"
+          onClick={() => {
+            setFilterStatus('all');
+            setHideEmergencyTable(false);
+            writeStoredBool(HIDE_EMERGENCY_TABLE_KEY, false);
+          }}
+          className={`figma-card p-4 text-left transition-all hover:border-slate-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 ${
+            filterStatus === 'all' ? 'border-slate-300' : ''
+          }`}
+        >
+          <div className="flex items-center justify-between text-xs text-slate-600 font-semibold">
             <span>รวมค่าใช้จ่ายฉุกเฉินทั้งหมด</span>
-            <MessageCircle className="w-4 h-4 text-rose-600" />
+            <MessageCircle className="w-4 h-4 text-rose-600 shrink-0" />
           </div>
           <div className="text-2xl font-bold font-mono-num text-slate-900 mt-1.5">
             ฿{formatTHB(stats.totalAmount)}
           </div>
-          <div className="text-xs text-slate-500 mt-1">
+          <div className="text-xs text-slate-600 mt-1">
             ทั้งหมด <strong className="font-mono-num">{emergencyExpenses.length}</strong> เอกสาร (เชื่อมงบรายเดือนอัตโนมัติ)
           </div>
-        </div>
+        </button>
       </div>
 
       {/* Two-Way Data Consistency Audit (Urgent Requests <-> Accounting Expenses) */}
@@ -1586,118 +1843,192 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
 
       {/* Public No-Login Urgent Submissions Inbox (Admin only) */}
       {urgentRequests.length > 0 && (
-        <div className="figma-card p-4 sm:p-5 space-y-3.5 border border-amber-300 bg-amber-50/30">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm sm:text-base font-bold text-slate-900 m-0 thai-heading">
-                คำขอเบิกด่วนจากภายนอก (ส่งโดยไม่ต้องเข้าสู่ระบบ)
-              </h2>
+        <div className="figma-card p-4 sm:p-5 space-y-3.5 border border-amber-300 bg-amber-50/25">
+          {/* Collapsible Section Header with Unresolved Alert Counts */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm sm:text-base font-bold text-slate-900 m-0 thai-heading">
+                  คำขอเบิกด่วนจากภายนอก (ส่งโดยไม่ต้องเข้าสู่ระบบ)
+                </h2>
+                <span className="text-xs font-mono-num text-slate-500">
+                  · ทั้งหมด {urgentRequests.length} รายการ
+                </span>
+              </div>
               <p className="text-xs text-slate-600 mt-0.5 mb-0 thai-prose">
                 ตรวจสอบข้อมูลติดต่อกลับ (LINE ID / อีเมล / เบอร์โทร) จัดกลุ่มตามวัน เดือน ปี หมวดหมู่ หรือผู้ส่งเรื่องเพื่อตรวจสอบและนำเข้าบัญชี
               </p>
             </div>
+
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               {!overheadReadiness.isFullyReady && (
                 <button
                   type="button"
                   disabled={settingUpOverhead}
                   onClick={() => handleSetupOverheadInfrastructure()}
-                  className="btn btn-sm btn-outline-primary inline-flex items-center gap-1 text-xs bg-white"
+                  className="h-9 px-3 rounded-lg border border-blue-200 bg-white hover:bg-blue-50 text-blue-800 inline-flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap transition-colors"
                 >
                   <Building2 className="w-3.5 h-3.5" />
                   {settingUpOverhead
                     ? 'กำลังตั้งค่า...'
-                    : 'ตั้งค่าโปรเจกต์กลางบริษัท (ขาย/สำนักงาน)'}
+                    : 'ตั้งค่าโปรเจกต์กลางบริษัท'}
                 </button>
               )}
-              <span className="text-xs font-mono-num font-bold text-amber-800">
-                รอตรวจสอบ{' '}
-                {
-                  urgentRequests.filter(
-                    (r) => getEffectiveUrgentRequestStatus(r, expenses) === 'pending_review'
-                  ).length
-                }{' '}
-                / ทั้งหมด {urgentRequests.length} รายการ
-              </span>
+
+              {/* Live Alert Counters for Overlooked Items */}
+              {urgentAlertStats.pendingReviewCount > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUrgentFilterStatus('pending_review');
+                    setHideUrgentTable(false);
+                    writeStoredBool(HIDE_URGENT_TABLE_KEY, false);
+                  }}
+                  className="h-9 px-3 rounded-lg border border-amber-400 bg-amber-100 hover:bg-amber-200/80 text-amber-950 text-xs font-bold font-mono-num inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                  title="กดเพื่อกรองเฉพาะคำขอที่รอตรวจสอบ"
+                >
+                  <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                  <span>รอตรวจ {urgentAlertStats.pendingReviewCount}</span>
+                </button>
+              ) : (
+                <span className="h-9 px-2.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>ตรวจครบแล้ว</span>
+                </span>
+              )}
+
+              {urgentAlertStats.brokenLinkCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUrgentFilterStatus('pending_review');
+                    setHideUrgentTable(false);
+                    writeStoredBool(HIDE_URGENT_TABLE_KEY, false);
+                  }}
+                  className="h-9 px-3 rounded-lg border border-rose-400 bg-rose-100 hover:bg-rose-200 text-rose-900 text-xs font-bold font-mono-num inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>ตกหล่นลิงก์ {urgentAlertStats.brokenLinkCount}</span>
+                </button>
+              )}
+
+              {urgentAlertStats.missingReceiptCount > 0 && (
+                <span
+                  className="h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold font-mono-num inline-flex items-center gap-1 whitespace-nowrap"
+                  title="จำนวนคำขอที่ไม่ได้แนบรูปใบเสร็จ"
+                >
+                  <ImageIcon className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <span>ไม่มีรูปบิล {urgentAlertStats.missingReceiptCount}</span>
+                </span>
+              )}
+
+              {/* Hide / Show Table Toggle Button */}
+              <button
+                type="button"
+                onClick={toggleHideUrgentTable}
+                aria-expanded={!hideUrgentTable}
+                className={`h-9 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                  hideUrgentTable
+                    ? 'border-slate-900 bg-slate-900 text-white hover:bg-slate-800'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                {hideUrgentTable ? (
+                  <>
+                    <Eye className="w-3.5 h-3.5 shrink-0" />
+                    <span>แสดงตาราง ({filteredUrgentRequests.length})</span>
+                    <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                  </>
+                ) : (
+                  <>
+                    <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                    <span>ซ่อนตาราง</span>
+                    <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                  </>
+                )}
+              </button>
             </div>
           </div>
 
-          <LedgerFilterGroupBar
-            compact
-            search={urgentSearch}
-            onSearchChange={setUrgentSearch}
-            searchPlaceholder="ค้นหาเลขที่ URG, ชื่อผู้ส่ง, ร้านค้า, รายละเอียด, เบอร์/LINE..."
-            dateFilter={urgentDateFilter}
-            onDateFilterChange={setUrgentDateFilter}
-            availableYears={urgentDateChoices.years}
-            availableMonths={urgentDateChoices.months}
-            sortBy={urgentSortBy}
-            onSortByChange={setUrgentSortBy}
-            groupBy={urgentGroupBy}
-            onGroupByChange={(g) => {
-              setUrgentGroupBy(g);
-              setCollapsedUrgentGroups({});
-            }}
-            groupOptions={DEFAULT_URGENT_GROUP_OPTIONS}
-            extraFilters={[
-              {
-                id: 'urgent-status',
-                label: 'สถานะคำขอเบิกด่วน',
-                value: urgentFilterStatus,
-                onChange: (val) =>
-                  setUrgentFilterStatus(
-                    val as 'all' | 'pending_review' | 'imported' | 'approved' | 'rejected'
-                  ),
-                minWidthClass: 'lg:min-w-[165px]',
-                options: [
-                  { value: 'all', label: `ทุกสถานะ (${urgentRequests.length})` },
-                  { value: 'pending_review', label: 'รอตรวจสอบ / นำเข้าบัญชี' },
-                  { value: 'imported', label: 'นำเข้าบัญชีแล้ว' },
-                  { value: 'approved', label: 'อนุมัติแล้ว' },
-                  { value: 'rejected', label: 'ปฏิเสธแล้ว' },
-                ],
-              },
-              {
-                id: 'urgent-requester',
-                label: 'ผู้ส่งเรื่อง',
-                value: urgentFilterRequester,
-                onChange: setUrgentFilterRequester,
-                minWidthClass: 'lg:min-w-[195px]',
-                options: urgentRequesterOptions,
-              },
-              {
-                id: 'urgent-category',
-                label: 'ประเภทค่าใช้จ่าย',
-                value: urgentFilterCategory,
-                onChange: setUrgentFilterCategory,
-                minWidthClass: 'lg:min-w-[195px]',
-                options: urgentCategoryOptions,
-              },
-            ]}
-            totalRawCount={urgentRequests.length}
-            filteredCount={filteredUrgentRequests.length}
-            filteredNetTotal={urgentFilteredNetTotal}
-            pendingCount={urgentFilteredPending.count}
-            pendingAmount={urgentFilteredPending.amount}
-            groupCount={groupedUrgentRequests.length}
-            allCollapsed={
-              urgentGroupBy !== 'none' &&
-              groupedUrgentRequests.length > 0 &&
-              groupedUrgentRequests.every((g) => Boolean(collapsedUrgentGroups[g.key]))
-            }
-            onToggleCollapseAll={() => {
-              const allCurCollapsed = groupedUrgentRequests.every((g) =>
-                Boolean(collapsedUrgentGroups[g.key])
-              );
-              const next: Record<string, boolean> = {};
-              if (!allCurCollapsed) {
-                for (const g of groupedUrgentRequests) next[g.key] = true;
-              }
-              setCollapsedUrgentGroups(next);
-            }}
-            hasActiveFilters={urgentHasActiveFilters}
-            onResetFilters={resetUrgentFilters}
-          />
+          {!hideUrgentTable && (
+            <>
+              <LedgerFilterGroupBar
+                compact
+                search={urgentSearch}
+                onSearchChange={setUrgentSearch}
+                searchPlaceholder="ค้นหาเลขที่ URG, ชื่อผู้ส่ง, ร้านค้า, รายละเอียด, เบอร์/LINE..."
+                dateFilter={urgentDateFilter}
+                onDateFilterChange={setUrgentDateFilter}
+                availableYears={urgentDateChoices.years}
+                availableMonths={urgentDateChoices.months}
+                sortBy={urgentSortBy}
+                onSortByChange={setUrgentSortBy}
+                groupBy={urgentGroupBy}
+                onGroupByChange={(g) => {
+                  setUrgentGroupBy(g);
+                  setCollapsedUrgentGroups({});
+                }}
+                groupOptions={DEFAULT_URGENT_GROUP_OPTIONS}
+                extraFilters={[
+                  {
+                    id: 'urgent-status',
+                    label: 'สถานะคำขอเบิกด่วน',
+                    value: urgentFilterStatus,
+                    onChange: (val) =>
+                      setUrgentFilterStatus(
+                        val as 'all' | 'pending_review' | 'imported' | 'approved' | 'rejected'
+                      ),
+                    options: [
+                      { value: 'all', label: `ทุกสถานะ (${urgentRequests.length})` },
+                      {
+                        value: 'pending_review',
+                        label: `รอตรวจสอบ / นำเข้าบัญชี (${urgentAlertStats.pendingReviewCount})`,
+                      },
+                      { value: 'imported', label: 'นำเข้าบัญชีแล้ว' },
+                      { value: 'approved', label: 'อนุมัติแล้ว' },
+                      { value: 'rejected', label: 'ปฏิเสธแล้ว' },
+                    ],
+                  },
+                  {
+                    id: 'urgent-requester',
+                    label: 'ผู้ส่งเรื่อง',
+                    value: urgentFilterRequester,
+                    onChange: setUrgentFilterRequester,
+                    options: urgentRequesterOptions,
+                  },
+                  {
+                    id: 'urgent-category',
+                    label: 'ประเภทค่าใช้จ่าย',
+                    value: urgentFilterCategory,
+                    onChange: setUrgentFilterCategory,
+                    options: urgentCategoryOptions,
+                  },
+                ]}
+                totalRawCount={urgentRequests.length}
+                filteredCount={filteredUrgentRequests.length}
+                filteredNetTotal={urgentFilteredNetTotal}
+                pendingCount={urgentFilteredPending.count}
+                pendingAmount={urgentFilteredPending.amount}
+                onPendingClick={() => setUrgentFilterStatus('pending_review')}
+                groupCount={groupedUrgentRequests.length}
+                allCollapsed={
+                  urgentGroupBy !== 'none' &&
+                  groupedUrgentRequests.length > 0 &&
+                  groupedUrgentRequests.every((g) => Boolean(collapsedUrgentGroups[g.key]))
+                }
+                onToggleCollapseAll={() => {
+                  const allCurCollapsed = groupedUrgentRequests.every((g) =>
+                    Boolean(collapsedUrgentGroups[g.key])
+                  );
+                  const next: Record<string, boolean> = {};
+                  if (!allCurCollapsed) {
+                    for (const g of groupedUrgentRequests) next[g.key] = true;
+                  }
+                  setCollapsedUrgentGroups(next);
+                }}
+                hasActiveFilters={urgentHasActiveFilters}
+                onResetFilters={resetUrgentFilters}
+              />
 
           {/* Mobile Urgent Request Cards */}
           <div className="md:hidden space-y-3">
@@ -1938,7 +2269,20 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                   <th>งาน / ประเภท / รายละเอียด</th>
                   <th className="text-end font-mono-num">ยอดสุทธิ</th>
                   <th className="text-center">หลักฐาน</th>
-                  <th className="text-end">จัดการ / นำเข้าบัญชี</th>
+                  <th className="text-end">
+                    <div className="inline-flex items-center justify-end gap-2">
+                      <span>จัดการ / นำเข้าบัญชี</span>
+                      <button
+                        type="button"
+                        onClick={toggleHideUrgentTable}
+                        title="ซ่อนรายการตารางนี้"
+                        className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <EyeOff className="w-3 h-3" />
+                        ซ่อน
+                      </button>
+                    </div>
+                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -2178,6 +2522,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
               </tbody>
             </table>
           </div>
+            </>
+          )}
         </div>
       )}
 
@@ -2234,10 +2580,19 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
             onChange: (val) => setFilterStatus(val as 'all' | EmergencyCashStatus),
             minWidthClass: 'lg:min-w-[175px]',
             options: [
-              { value: 'all', label: 'ทุกสถานะการเบิกคืน' },
-              { value: 'pending_reimburse', label: 'รอตรวจสอบ / เบิกคืน' },
-              { value: 'approved', label: 'อนุมัติจ่ายคืนแล้ว' },
-              { value: 'reimbursed', label: 'คืนเงินสดเรียบร้อย' },
+              { value: 'all', label: `ทุกสถานะการเบิกคืน (${emergencyExpenses.length})` },
+              {
+                value: 'pending_reimburse',
+                label: `รอตรวจสอบ / เบิกคืน (${stats.pendingCount})`,
+              },
+              {
+                value: 'approved',
+                label: `อนุมัติจ่ายคืนแล้ว (${stats.approvedCount})`,
+              },
+              {
+                value: 'reimbursed',
+                label: `คืนเงินสดเรียบร้อย (${stats.reimbursedCount})`,
+              },
             ],
           },
         ]}
@@ -2246,6 +2601,11 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
         filteredNetTotal={filteredNetTotal}
         pendingCount={filteredPendingReimburse.count}
         pendingAmount={filteredPendingReimburse.amount}
+        onPendingClick={() => {
+          setFilterStatus('pending_reimburse');
+          setHideEmergencyTable(false);
+          writeStoredBool(HIDE_EMERGENCY_TABLE_KEY, false);
+        }}
         groupCount={groupedEmergencyExpenses.length}
         allCollapsed={
           groupBy !== 'none' &&
@@ -2281,6 +2641,94 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
 
       {/* Emergency Cash List (Mobile Cards + Tablet/Desktop Table) */}
       <div className="figma-card overflow-hidden">
+        {/* Table Control Header Bar with Hide/Show & Overlooked Item Alerts */}
+        <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <h2 className="text-sm font-bold text-slate-900 m-0 thai-heading">
+              รายการเบิกจ่ายเงินสดฉุกเฉิน
+            </h2>
+            <span className="text-xs font-mono-num text-slate-500">
+              · แสดง {filtered.length} / {emergencyExpenses.length} รายการ · ฿{formatTHB(filteredNetTotal)}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {stats.pendingCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilterStatus('pending_reimburse');
+                  setHideEmergencyTable(false);
+                  writeStoredBool(HIDE_EMERGENCY_TABLE_KEY, false);
+                }}
+                className="h-8 px-2.5 rounded-lg border border-amber-400 bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-bold font-mono-num inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                title="กดเพื่อดูรายการที่ยังรอตรวจสอบ / ยังไม่ได้เปลี่ยนสถานะ"
+              >
+                <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                <span>รอตรวจ {stats.pendingCount} (฿{formatTHB(stats.pendingAmount)})</span>
+              </button>
+            ) : (
+              <span className="h-8 px-2.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>เปลี่ยนสถานะครบแล้ว</span>
+              </span>
+            )}
+
+            {stats.approvedCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilterStatus('approved');
+                  setHideEmergencyTable(false);
+                  writeStoredBool(HIDE_EMERGENCY_TABLE_KEY, false);
+                }}
+                className="h-8 px-2.5 rounded-lg border border-blue-300 bg-blue-100 hover:bg-blue-200/80 text-blue-950 text-xs font-bold font-mono-num inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                title="กดเพื่อดูรายการที่อนุมัติแล้วแต่รอคืนเงินสด"
+              >
+                <Clock className="w-3.5 h-3.5 shrink-0" />
+                <span>รอคืนเงิน {stats.approvedCount} (฿{formatTHB(stats.approvedAmount)})</span>
+              </button>
+            )}
+
+            {stats.missingReceiptCount > 0 && (
+              <span
+                className="h-8 px-2.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold font-mono-num inline-flex items-center gap-1 whitespace-nowrap"
+                title="รายการที่ยังไม่มีรูปหลักฐาน/สแกนใบเสร็จ"
+              >
+                <ImageIcon className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                <span>ขาดหลักฐาน {stats.missingReceiptCount}</span>
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={toggleHideEmergencyTable}
+              aria-expanded={!hideEmergencyTable}
+              className={`h-8 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                hideEmergencyTable
+                  ? 'border-slate-900 bg-slate-900 text-white hover:bg-slate-800'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              {hideEmergencyTable ? (
+                <>
+                  <Eye className="w-3.5 h-3.5 shrink-0" />
+                  <span>แสดงรายการ ({filtered.length})</span>
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                </>
+              ) : (
+                <>
+                  <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                  <span>ซ่อนรายการ</span>
+                  <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {!hideEmergencyTable && (
+        <>
         {/* Mobile Cards */}
         <div className="md:hidden divide-y divide-slate-200">
           {filtered.length === 0 ? (
@@ -2330,7 +2778,6 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                   {!isCollapsed &&
                     group.items.map((exp) => {
                       const status = exp.emergencyStatus || 'pending_reimburse';
-                      const statusMeta = STATUS_META[status];
                       const isSupplier = exp.payerType === 'supplier';
                       const photoCount = (exp.receiptUrl ? 1 : 0) + (exp.extraPhotoUrl ? 1 : 0);
                       const inferredCat = inferExpenseCategoryLabel({
@@ -2341,7 +2788,16 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                       });
 
                       return (
-                        <div key={exp.id} className="p-4 space-y-2.5 text-xs">
+                        <div
+                          key={exp.id}
+                          className={`p-4 space-y-3 text-xs ${
+                            status === 'pending_reimburse'
+                              ? 'bg-amber-50/50'
+                              : status === 'approved'
+                                ? 'bg-blue-50/30'
+                                : 'bg-white'
+                          }`}
+                        >
                           <div className="flex items-start justify-between gap-2">
                             <div>
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -2411,18 +2867,13 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                           </div>
 
                           <div>
-                            <select
-                              aria-label="สถานะการเบิกคืนเงินสด"
-                              className={`form-select form-select-sm text-xs font-semibold border w-full ${statusMeta.badgeCls}`}
-                              value={status}
-                              onChange={(e) =>
-                                handleStatusChange(exp, e.target.value as EmergencyCashStatus)
-                              }
-                            >
-                              <option value="pending_reimburse">รอตรวจสอบ / เบิกคืน</option>
-                              <option value="approved">อนุมัติจ่ายคืนแล้ว</option>
-                              <option value="reimbursed">คืนเงินสดเรียบร้อย</option>
-                            </select>
+                            <ReimbursementStatusControl
+                              compact
+                              status={status}
+                              paymentDate={exp.paymentDate}
+                              disabled={updatingStatusId === exp.id}
+                              onChange={(nextStatus) => handleStatusChange(exp, nextStatus)}
+                            />
                           </div>
 
                           <div className="flex flex-wrap items-center gap-1.5 pt-1">
@@ -2500,8 +2951,30 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                 <th className="px-4 py-3">โปรเจกต์ / หมวดหมู่ / รายละเอียด</th>
                 <th className="px-4 py-3 text-end">ยอดเบิกคืนสุทธิ</th>
                 <th className="px-4 py-3 text-center">รูปหลักฐาน</th>
-                <th className="px-4 py-3 text-center">สถานะเบิกคืน</th>
-                <th className="px-4 py-3 text-end">เอกสาร A4 / แจ้งเตือน LINE</th>
+                <th className="px-4 py-3 text-center">
+                  <div className="inline-flex items-center justify-center gap-1.5">
+                    <span>สถานะเบิกคืน</span>
+                    {stats.pendingCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-400 text-amber-950 font-mono-num text-[10.5px] font-bold">
+                        {stats.pendingCount}
+                      </span>
+                    )}
+                  </div>
+                </th>
+                <th className="px-4 py-3 text-end">
+                  <div className="inline-flex items-center justify-end gap-2">
+                    <span>เอกสาร A4 / แจ้งเตือน LINE</span>
+                    <button
+                      type="button"
+                      onClick={toggleHideEmergencyTable}
+                      title="ซ่อนรายการตารางนี้"
+                      className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <EyeOff className="w-3 h-3" />
+                      ซ่อน
+                    </button>
+                  </div>
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -2558,7 +3031,6 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                       {!isCollapsed &&
                         group.items.map((exp) => {
                           const status = exp.emergencyStatus || 'pending_reimburse';
-                          const statusMeta = STATUS_META[status];
                           const isSupplier = exp.payerType === 'supplier';
                           const photoCount =
                             (exp.receiptUrl ? 1 : 0) + (exp.extraPhotoUrl ? 1 : 0);
@@ -2570,7 +3042,16 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                           });
 
                           return (
-                            <tr key={exp.id}>
+                            <tr
+                              key={exp.id}
+                              className={
+                                status === 'pending_reimburse'
+                                  ? 'bg-amber-50/45 hover:bg-amber-50/80 transition-colors'
+                                  : status === 'approved'
+                                    ? 'bg-blue-50/25 hover:bg-blue-50/55 transition-colors'
+                                    : undefined
+                              }
+                            >
                               <td className="px-4 py-3">
                                 <div className="font-mono-num font-bold text-rose-700 text-xs">
                                   {exp.emergencyVoucherNo || `ECV-${exp.id.slice(0, 6).toUpperCase()}`}
@@ -2697,18 +3178,12 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
                               </td>
 
                               <td className="px-4 py-3 text-center">
-                                <select
-                                  aria-label="สถานะการเบิกคืนเงินสด"
-                                  className={`form-select form-select-sm text-xs font-semibold border ${statusMeta.badgeCls}`}
-                                  value={status}
-                                  onChange={(e) =>
-                                    handleStatusChange(exp, e.target.value as EmergencyCashStatus)
-                                  }
-                                >
-                                  <option value="pending_reimburse">รอตรวจสอบ / เบิกคืน</option>
-                                  <option value="approved">อนุมัติจ่ายคืนแล้ว</option>
-                                  <option value="reimbursed">คืนเงินสดเรียบร้อย</option>
-                                </select>
+                                <ReimbursementStatusControl
+                                  status={status}
+                                  paymentDate={exp.paymentDate}
+                                  disabled={updatingStatusId === exp.id}
+                                  onChange={(nextStatus) => handleStatusChange(exp, nextStatus)}
+                                />
                               </td>
 
                               <td className="px-4 py-3 text-end">
@@ -2771,6 +3246,8 @@ export const EmergencyCashView: React.FC<EmergencyCashViewProps> = ({
             </tbody>
           </table>
         </div>
+        </>
+        )}
       </div>
 
       {/* Create / Edit Emergency Cash Modal */}

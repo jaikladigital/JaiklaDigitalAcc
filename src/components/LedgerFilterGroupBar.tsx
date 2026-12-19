@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useId } from 'react';
 import {
+  AlertCircle,
   ArrowDownUp,
   Calendar,
   ChevronDown,
@@ -12,6 +13,7 @@ import {
   Store,
   Tag,
   UserCheck,
+  X,
 } from 'lucide-react';
 import { formatTHB } from '../utils/formatters';
 import {
@@ -59,6 +61,7 @@ interface LedgerFilterGroupBarProps {
   filteredNetTotal: number;
   pendingCount?: number;
   pendingAmount?: number;
+  onPendingClick?: () => void;
 
   groupCount?: number;
   allCollapsed?: boolean;
@@ -102,6 +105,13 @@ export const DEFAULT_EXPENSES_GROUP_OPTIONS: GroupOptionConfig[] = [
   { value: 'vendor', label: 'ร้านค้า / ผู้รับเงินเดียวกัน' },
 ];
 
+function getBalancedFilterGridCols(count: number): string {
+  if (count <= 1) return 'grid-cols-1';
+  if (count === 2) return 'grid-cols-1 sm:grid-cols-2';
+  if (count === 3) return 'grid-cols-1 sm:grid-cols-3';
+  return 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-4';
+}
+
 export const LedgerFilterGroupBar: React.FC<LedgerFilterGroupBarProps> = ({
   search,
   onSearchChange,
@@ -121,6 +131,7 @@ export const LedgerFilterGroupBar: React.FC<LedgerFilterGroupBarProps> = ({
   filteredNetTotal,
   pendingCount,
   pendingAmount,
+  onPendingClick,
   groupCount = 0,
   allCollapsed = false,
   onToggleCollapseAll,
@@ -130,143 +141,255 @@ export const LedgerFilterGroupBar: React.FC<LedgerFilterGroupBarProps> = ({
   exportLabel = 'Export Excel',
   compact = false,
 }) => {
+  const uid = useId();
   const visibleMonths =
     dateFilter.year === 'all'
       ? availableMonths
       : availableMonths.filter((m) => m.year === dateFilter.year);
 
+  const activeFilterCount =
+    (search.trim() ? 1 : 0) +
+    extraFilters.filter((ef) => ef.value !== 'all').length +
+    (dateFilter.year !== 'all' ? 1 : 0) +
+    (dateFilter.month !== 'all' ? 1 : 0) +
+    (dateFilter.exactDate ? 1 : 0) +
+    (sortBy !== 'date_desc' ? 1 : 0) +
+    (groupBy !== 'none' ? 1 : 0);
+
   return (
     <div
       className={`rounded-xl border border-slate-200 bg-white ${
-        compact ? 'p-3 sm:p-3.5' : 'p-3.5 sm:p-4'
-      } space-y-3`}
+        compact ? 'p-3.5 sm:p-4' : 'p-4 sm:p-5'
+      } space-y-3.5`}
     >
-      {/* Row 1: Search + Contextual Filters */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex lg:flex-wrap items-center gap-2">
-        <div className="relative sm:col-span-2 lg:flex-1 lg:min-w-[230px]">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+      {/* Row 1: Primary Search Bar + Action Buttons */}
+      <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+        <div className="relative flex-1 min-w-0">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
-            className="form-control !pl-9"
+            className={`w-full h-10 rounded-lg border pl-10 pr-9 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900 ${
+              search.trim()
+                ? 'border-slate-900 bg-slate-50/60 font-medium'
+                : 'border-slate-300 bg-white hover:border-slate-400'
+            }`}
             placeholder={searchPlaceholder}
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
             aria-label={searchPlaceholder}
           />
-        </div>
-
-        {extraFilters.map((ef) => (
-          <select
-            key={ef.id}
-            aria-label={ef.label}
-            className={`form-select w-full lg:w-auto ${ef.minWidthClass || 'lg:min-w-[165px]'}`}
-            value={ef.value}
-            onChange={(e) => ef.onChange(e.target.value)}
-          >
-            {ef.options.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        ))}
-      </div>
-
-      {/* Row 2: Year / Month / Exact Date + Sort */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex lg:flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-        <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-600 whitespace-nowrap shrink-0">
-          <Calendar className="w-3.5 h-3.5 text-slate-500" />
-          <span>ช่วงเวลา:</span>
-        </div>
-
-        <select
-          aria-label="กรองตามปี"
-          className="form-select form-select-sm w-full lg:w-auto lg:min-w-[155px] font-mono-num"
-          value={dateFilter.year}
-          onChange={(e) => {
-            const nextYear = e.target.value;
-            const monthStillValid =
-              nextYear === 'all' ||
-              dateFilter.month === 'all' ||
-              dateFilter.month.startsWith(`${nextYear}-`);
-            onDateFilterChange({
-              year: nextYear,
-              month: monthStillValid ? dateFilter.month : 'all',
-              exactDate:
-                nextYear === 'all' || dateFilter.exactDate.startsWith(`${nextYear}-`)
-                  ? dateFilter.exactDate
-                  : '',
-            });
-          }}
-        >
-          <option value="all">ทุกปี ({totalRawCount})</option>
-          {availableYears.map((y) => (
-            <option key={y.value} value={y.value}>
-              {y.label}
-            </option>
-          ))}
-        </select>
-
-        <select
-          aria-label="กรองตามเดือน"
-          className="form-select form-select-sm w-full lg:w-auto lg:min-w-[165px] font-mono-num"
-          value={dateFilter.month}
-          onChange={(e) => {
-            const nextMonth = e.target.value;
-            onDateFilterChange({
-              year: nextMonth !== 'all' ? nextMonth.slice(0, 4) : dateFilter.year,
-              month: nextMonth,
-              exactDate:
-                nextMonth === 'all' || dateFilter.exactDate.startsWith(nextMonth)
-                  ? dateFilter.exactDate
-                  : '',
-            });
-          }}
-        >
-          <option value="all">ทุกเดือน</option>
-          {visibleMonths.map((m) => (
-            <option key={m.value} value={m.value}>
-              {m.label}
-            </option>
-          ))}
-        </select>
-
-        <div className="flex items-center gap-1.5 w-full lg:w-auto">
-          <input
-            type="date"
-            aria-label="เลือกวันที่เฉพาะเจาะจง"
-            title="กรองเจาะจงรายวัน"
-            className="form-control form-control-sm font-mono-num w-full lg:w-[150px]"
-            value={dateFilter.exactDate}
-            onChange={(e) => {
-              const d = e.target.value;
-              onDateFilterChange({
-                year: d ? d.slice(0, 4) : dateFilter.year,
-                month: d ? d.slice(0, 7) : dateFilter.month,
-                exactDate: d,
-              });
-            }}
-          />
-          {dateFilter.exactDate && (
+          {search.trim() && (
             <button
               type="button"
-              onClick={() => onDateFilterChange({ ...dateFilter, exactDate: '' })}
-              className="btn btn-sm btn-light border text-xs whitespace-nowrap shrink-0"
-              title="ล้างวันที่ที่เลือก"
+              onClick={() => onSearchChange('')}
+              aria-label="ล้างคำค้นหา"
+              title="ล้างคำค้นหา"
+              className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-md inline-flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition-colors"
             >
-              ล้างวัน
+              <X className="w-3.5 h-3.5" />
             </button>
           )}
         </div>
 
-        <div className="lg:ms-auto flex items-center gap-2 w-full sm:col-span-2 lg:w-auto">
-          <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 whitespace-nowrap shrink-0">
-            <ArrowDownUp className="w-3.5 h-3.5 text-slate-500" />
-            เรียง:
-          </span>
+        <div className="flex items-center gap-2 shrink-0">
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={onResetFilters}
+              className="h-10 px-3.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>ล้างตัวกรอง{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}</span>
+            </button>
+          )}
+          {onExportExcel && filteredCount > 0 && (
+            <button
+              type="button"
+              onClick={onExportExcel}
+              className="h-10 px-3.5 rounded-lg border border-blue-200 bg-blue-50/70 hover:bg-blue-100 text-xs font-semibold text-blue-800 inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>{exportLabel}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Row 2: Balanced Contextual Filter Grid (No Orphan Wrapping) */}
+      {extraFilters.length > 0 && (
+        <div className={`grid gap-2.5 ${getBalancedFilterGridCols(extraFilters.length)}`}>
+          {extraFilters.map((ef) => {
+            const isActive = ef.value !== 'all';
+            return (
+              <div key={ef.id} className="min-w-0 space-y-1">
+                <label
+                  htmlFor={ef.id}
+                  className="block text-[11px] font-semibold text-slate-500 leading-none truncate"
+                >
+                  {ef.label}
+                </label>
+                <select
+                  id={ef.id}
+                  aria-label={ef.label}
+                  className={`w-full h-9 rounded-lg border px-2.5 text-xs transition-colors focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900 ${
+                    isActive
+                      ? 'border-slate-900 bg-slate-50 text-slate-900 font-semibold'
+                      : 'border-slate-200 bg-slate-50/40 text-slate-700 hover:border-slate-300 hover:bg-white'
+                  }`}
+                  value={ef.value}
+                  onChange={(e) => ef.onChange(e.target.value)}
+                >
+                  {ef.options.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Row 3: Aligned 4-Column Time Range & Sort Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <div className="min-w-0 space-y-1">
+          <label
+            htmlFor={`${uid}-year`}
+            className="flex items-center gap-1 text-[11px] font-semibold text-slate-500 leading-none"
+          >
+            <Calendar className="w-3 h-3 text-slate-400" />
+            <span>ปี</span>
+          </label>
           <select
+            id={`${uid}-year`}
+            aria-label="กรองตามปี"
+            className={`w-full h-9 rounded-lg border px-2.5 text-xs font-mono-num transition-colors focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900 ${
+              dateFilter.year !== 'all'
+                ? 'border-slate-900 bg-slate-50 text-slate-900 font-semibold'
+                : 'border-slate-200 bg-slate-50/40 text-slate-700 hover:border-slate-300 hover:bg-white'
+            }`}
+            value={dateFilter.year}
+            onChange={(e) => {
+              const nextYear = e.target.value;
+              const monthStillValid =
+                nextYear === 'all' ||
+                dateFilter.month === 'all' ||
+                dateFilter.month.startsWith(`${nextYear}-`);
+              onDateFilterChange({
+                year: nextYear,
+                month: monthStillValid ? dateFilter.month : 'all',
+                exactDate:
+                  nextYear === 'all' || dateFilter.exactDate.startsWith(`${nextYear}-`)
+                    ? dateFilter.exactDate
+                    : '',
+              });
+            }}
+          >
+            <option value="all">ทุกปี ({totalRawCount})</option>
+            {availableYears.map((y) => (
+              <option key={y.value} value={y.value}>
+                {y.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="min-w-0 space-y-1">
+          <label
+            htmlFor={`${uid}-month`}
+            className="block text-[11px] font-semibold text-slate-500 leading-none"
+          >
+            เดือน
+          </label>
+          <select
+            id={`${uid}-month`}
+            aria-label="กรองตามเดือน"
+            className={`w-full h-9 rounded-lg border px-2.5 text-xs font-mono-num transition-colors focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900 ${
+              dateFilter.month !== 'all'
+                ? 'border-slate-900 bg-slate-50 text-slate-900 font-semibold'
+                : 'border-slate-200 bg-slate-50/40 text-slate-700 hover:border-slate-300 hover:bg-white'
+            }`}
+            value={dateFilter.month}
+            onChange={(e) => {
+              const nextMonth = e.target.value;
+              onDateFilterChange({
+                year: nextMonth !== 'all' ? nextMonth.slice(0, 4) : dateFilter.year,
+                month: nextMonth,
+                exactDate:
+                  nextMonth === 'all' || dateFilter.exactDate.startsWith(nextMonth)
+                    ? dateFilter.exactDate
+                    : '',
+              });
+            }}
+          >
+            <option value="all">ทุกเดือน</option>
+            {visibleMonths.map((m) => (
+              <option key={m.value} value={m.value}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="min-w-0 space-y-1">
+          <label
+            htmlFor={`${uid}-date`}
+            className="block text-[11px] font-semibold text-slate-500 leading-none"
+          >
+            เจาะจงวันที่
+          </label>
+          <div className="flex items-center gap-1.5">
+            <input
+              id={`${uid}-date`}
+              type="date"
+              aria-label="เลือกวันที่เฉพาะเจาะจง"
+              title="กรองเจาะจงรายวัน"
+              className={`flex-1 min-w-0 h-9 rounded-lg border px-2.5 text-xs font-mono-num transition-colors focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900 ${
+                dateFilter.exactDate
+                  ? 'border-slate-900 bg-slate-50 text-slate-900 font-semibold'
+                  : 'border-slate-200 bg-slate-50/40 text-slate-700 hover:border-slate-300 hover:bg-white'
+              }`}
+              value={dateFilter.exactDate}
+              onChange={(e) => {
+                const d = e.target.value;
+                onDateFilterChange({
+                  year: d ? d.slice(0, 4) : dateFilter.year,
+                  month: d ? d.slice(0, 7) : dateFilter.month,
+                  exactDate: d,
+                });
+              }}
+            />
+            {dateFilter.exactDate && (
+              <button
+                type="button"
+                onClick={() => onDateFilterChange({ ...dateFilter, exactDate: '' })}
+                className="h-9 w-9 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-600 inline-flex items-center justify-center shrink-0 transition-colors"
+                title="ล้างวันที่ที่เลือก"
+                aria-label="ล้างวันที่ที่เลือก"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="min-w-0 space-y-1">
+          <label
+            htmlFor={`${uid}-sort`}
+            className="flex items-center gap-1 text-[11px] font-semibold text-slate-500 leading-none"
+          >
+            <ArrowDownUp className="w-3 h-3 text-slate-400" />
+            <span>เรียงลำดับ</span>
+          </label>
+          <select
+            id={`${uid}-sort`}
             aria-label="เรียงลำดับข้อมูล"
-            className="form-select form-select-sm w-full lg:w-auto lg:min-w-[195px]"
+            className={`w-full h-9 rounded-lg border px-2.5 text-xs transition-colors focus:outline-none focus:ring-2 focus:ring-slate-900/15 focus:border-slate-900 ${
+              sortBy !== 'date_desc'
+                ? 'border-slate-900 bg-slate-50 text-slate-900 font-semibold'
+                : 'border-slate-200 bg-slate-50/40 text-slate-700 hover:border-slate-300 hover:bg-white'
+            }`}
             value={sortBy}
             onChange={(e) => onSortByChange(e.target.value as LedgerSortOption)}
           >
@@ -280,12 +403,12 @@ export const LedgerFilterGroupBar: React.FC<LedgerFilterGroupBarProps> = ({
         </div>
       </div>
 
-      {/* Row 3: Grouping Segmented Tabs + Summary + Reset/Collapse/Export */}
-      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 pt-2 border-t border-slate-100">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 me-1 whitespace-nowrap shrink-0">
-            <Layers className="w-3.5 h-3.5 text-slate-500" />
-            จัดกลุ่ม:
+      {/* Row 4: Grouping Segmented Control + Tabular Summary Strip */}
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 pt-3 border-t border-slate-100">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 whitespace-nowrap shrink-0">
+            <Layers className="w-3.5 h-3.5 text-slate-400" />
+            จัดกลุ่ม
           </span>
           <div
             role="group"
@@ -301,8 +424,8 @@ export const LedgerFilterGroupBar: React.FC<LedgerFilterGroupBarProps> = ({
                   onClick={() => onGroupByChange(opt.value)}
                   className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                     active
-                      ? 'bg-white text-slate-900 shadow-xs font-semibold border border-slate-200'
-                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+                      ? 'bg-slate-900 text-white shadow-xs font-semibold'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/80'
                   }`}
                 >
                   {opt.label}
@@ -312,7 +435,7 @@ export const LedgerFilterGroupBar: React.FC<LedgerFilterGroupBarProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs font-mono-num">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs font-mono-num">
           <div className="text-slate-600 whitespace-nowrap">
             แสดง <strong className="text-slate-900">{filteredCount}</strong>
             {filteredCount !== totalRawCount ? ` / ${totalRawCount}` : ''} รายการ
@@ -320,26 +443,39 @@ export const LedgerFilterGroupBar: React.FC<LedgerFilterGroupBarProps> = ({
               ·
             </span>
             รวมสุทธิ <strong className="text-slate-900">฿{formatTHB(filteredNetTotal)}</strong>
-            {typeof pendingCount === 'number' && pendingCount > 0 && (
-              <>
-                <span className="mx-1.5 text-slate-300" aria-hidden="true">
-                  ·
-                </span>
-                <span className="text-amber-800 font-semibold">
+          </div>
+
+          {typeof pendingCount === 'number' && pendingCount > 0 && (
+            onPendingClick ? (
+              <button
+                type="button"
+                onClick={onPendingClick}
+                className="inline-flex items-center gap-1 text-xs font-semibold text-amber-900 hover:text-amber-950 underline decoration-amber-400 underline-offset-2 whitespace-nowrap shrink-0"
+              >
+                <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span>
                   ค้างดำเนินการ {pendingCount} รายการ
                   {typeof pendingAmount === 'number' && pendingAmount > 0
                     ? ` (฿${formatTHB(pendingAmount)})`
                     : ''}
                 </span>
-              </>
-            )}
-          </div>
+              </button>
+            ) : (
+              <span className="inline-flex items-center gap-1 text-amber-800 font-semibold whitespace-nowrap">
+                <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                ค้างดำเนินการ {pendingCount} รายการ
+                {typeof pendingAmount === 'number' && pendingAmount > 0
+                  ? ` (฿${formatTHB(pendingAmount)})`
+                  : ''}
+              </span>
+            )
+          )}
 
           {groupBy !== 'none' && groupCount > 1 && onToggleCollapseAll && (
             <button
               type="button"
               onClick={onToggleCollapseAll}
-              className="btn btn-sm btn-light border text-xs whitespace-nowrap shrink-0 inline-flex items-center gap-1"
+              className="h-8 px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors"
             >
               {allCollapsed ? (
                 <>
@@ -352,28 +488,6 @@ export const LedgerFilterGroupBar: React.FC<LedgerFilterGroupBarProps> = ({
                   ยุบทุกกลุ่ม ({groupCount})
                 </>
               )}
-            </button>
-          )}
-
-          {hasActiveFilters && (
-            <button
-              type="button"
-              onClick={onResetFilters}
-              className="btn btn-sm btn-outline-secondary text-xs whitespace-nowrap shrink-0 inline-flex items-center gap-1"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              ล้างตัวกรอง
-            </button>
-          )}
-
-          {onExportExcel && filteredCount > 0 && (
-            <button
-              type="button"
-              onClick={onExportExcel}
-              className="btn btn-sm btn-outline-primary text-xs whitespace-nowrap shrink-0 inline-flex items-center gap-1"
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5" />
-              {exportLabel}
             </button>
           )}
         </div>
